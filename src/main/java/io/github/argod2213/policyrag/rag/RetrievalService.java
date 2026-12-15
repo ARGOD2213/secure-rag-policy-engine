@@ -96,7 +96,8 @@ public class RetrievalService {
         Map<String, Object> metadata = hit.getMetadata();
         String documentId = String.valueOf(metadata.get(DocumentIngestionService.DOCUMENT_ID_KEY));
         String title = String.valueOf(metadata.get(DocumentIngestionService.TITLE_KEY));
-        Audience audience = Audience.valueOf(String.valueOf(metadata.get(AccessPolicy.AUDIENCE_KEY)));
+        // Same lenient parsing as AccessPolicy.canSee(), which already accepted this chunk.
+        Audience audience = Audience.parse(String.valueOf(metadata.get(AccessPolicy.AUDIENCE_KEY))).orElseThrow();
         int chunkIndex = toInt(metadata.get(DocumentIngestionService.CHUNK_INDEX_KEY));
 
         // Keyword-only hits have no cosine score; report 0.0 for them.

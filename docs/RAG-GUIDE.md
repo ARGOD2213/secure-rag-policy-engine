@@ -396,6 +396,7 @@ coverage **0.938**, abstention accuracy **0.938** (15/16), access violations **0
 | RAG part | Test (class.method) | What it asserts |
 |---|---|---|
 | Role -> audience rule, filter fails closed | `AccessPolicyTest` (`rolesUnlockMatchingAudiences`, `adminSeesEverything`, `canSeeFailsClosed`) | HR unlocks HR, ADMIN sees all, a chunk with no/unknown audience is dropped |
+| Defense in depth: Java re-check | `RetrievalServiceTest.chunkOutsideTheCallersAudiencesIsDroppedEvenIfAQueryReturnsIt` | an HR chunk (or one without an audience) handed back by a broken query is dropped for an employee |
 | Role filter inside the pgvector query | `PolicyRagIT.vectorHalfAppliesTheAudienceFilterInsideThePgvectorQuery` | direct vector search with the filter returns no HR chunk (and does without it) |
 | Role filter inside the full-text query | `PolicyRagIT.keywordHalfOfHybridSearchAppliesTheAudienceFilterInSql` | "salary band L3" finds nothing as EMPLOYEE, finds the compensation policy as HR |
 | Role filter end to end | `PolicyRagIT.employeeCannotLearnHrOnlyFacts`, `PolicyRagIT.hrUserCanAnswerTheSameQuestion`, `ApiSecurityWebMvcTest.askUsesAudiencesFromTheTokenNotFromTheRequest` | alice gets "not found" and no HR text; hana gets the cited answer; roles come from the JWT only |

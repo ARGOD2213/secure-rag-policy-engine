@@ -91,6 +91,6 @@ class AnswerServiceInjectionTest {
     private AnswerService service(AppProperties.Guard guardConfig) {
         AppProperties props = TestProperties.withGuard(guardConfig);
         return new AnswerService(retrieval, new PromptFactory(), new PromptInjectionGuard(props),
-                ChatClient.builder(model), props);
+                ChatClient.builder(model), new AnswerCache(props), props);
     }
 }

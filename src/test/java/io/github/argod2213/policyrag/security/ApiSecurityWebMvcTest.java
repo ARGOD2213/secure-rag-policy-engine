@@ -16,6 +16,7 @@ import io.github.argod2213.policyrag.rag.AnswerResponse;
 import io.github.argod2213.policyrag.rag.AnswerService;
 import io.github.argod2213.policyrag.rag.AskController;
 import io.github.argod2213.policyrag.rag.LlmAnswer;
+import io.github.argod2213.policyrag.web.RateLimiter;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
@@ -68,7 +69,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  * (401), authorization (403) and role-to-audience mapping.
  */
 @WebMvcTest(controllers = {AuthController.class, AskController.class, DocumentController.class, EvalController.class})
-@Import({SecurityConfig.class, TokenService.class, RefreshTokenStore.class, CurrentUser.class, AccessPolicy.class})
+@Import({SecurityConfig.class, TokenService.class, RefreshTokenStore.class, CurrentUser.class, AccessPolicy.class,
+        RateLimiter.class})
 @EnableConfigurationProperties(AppProperties.class)
 @ActiveProfiles("test")
 class ApiSecurityWebMvcTest {

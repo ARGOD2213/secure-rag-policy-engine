@@ -37,22 +37,30 @@ public class AnswerService {
     private final PromptFactory prompts;
     private final PromptInjectionGuard guard;
     private final ChatClient chatClient;
+    private final AnswerCache cache;
     private final AppProperties.Rag config;
 
     public AnswerService(RetrievalService retrieval, PromptFactory prompts, PromptInjectionGuard guard,
-                         ChatClient.Builder chatClientBuilder, AppProperties properties) {
+                         ChatClient.Builder chatClientBuilder, AnswerCache cache, AppProperties properties) {
         this.retrieval = retrieval;
         this.prompts = prompts;
         this.guard = guard;
         this.chatClient = chatClientBuilder.build();
+        this.cache = cache;
         this.config = properties.rag();
     }
 
+    /** API entry point: cached per question and audience set. */
     public AnswerResponse answer(String question, Integer topK, Set<Audience> visible) {
-        return answerWithContext(question, topK, visible).response();
+        int effectiveTopK = retrieval.effectiveTopK(topK);
+        return cache.get(question, effectiveTopK, visible,
+                () -> answerWithContext(question, topK, visible).response());
     }
 
-    /** Same as {@link #answer} but also exposes the retrieved chunks (used by the evaluator). */
+    /**
+     * Same as {@link #answer} but uncached, and also exposes the retrieved chunks (used by the
+     * evaluator, which must measure the live pipeline).
+     */
     public Result answerWithContext(String question, Integer topK, Set<Audience> visible) {
         PromptInjectionGuard.Scan questionScan = guard.scan(question);
         if (guard.blocksQuestion(questionScan)) {

@@ -10,6 +10,7 @@ import org.springframework.ai.reader.tika.TikaDocumentReader;
 import org.springframework.ai.transformer.splitter.TokenTextSplitter;
 import org.springframework.ai.vectorstore.VectorStore;
 import org.springframework.ai.vectorstore.filter.FilterExpressionBuilder;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.core.io.ByteArrayResource;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -45,10 +46,13 @@ public class DocumentIngestionService {
     private final VectorStore vectorStore;
     private final PolicyDocumentRepository repository;
     private final TokenTextSplitter splitter;
+    private final ApplicationEventPublisher events;
 
-    public DocumentIngestionService(VectorStore vectorStore, PolicyDocumentRepository repository, AppProperties properties) {
+    public DocumentIngestionService(VectorStore vectorStore, PolicyDocumentRepository repository,
+                                    ApplicationEventPublisher events, AppProperties properties) {
         this.vectorStore = vectorStore;
         this.repository = repository;
+        this.events = events;
         AppProperties.Ingestion cfg = properties.ingestion();
         this.splitter = TokenTextSplitter.builder()
                 .withChunkSize(cfg.chunkSizeTokens())
@@ -78,6 +82,7 @@ public class DocumentIngestionService {
         PolicyDocument doc = new PolicyDocument(documentId, command.title(), command.audience(), command.sourceName(),
                 command.contentType(), sha, chunks.size(), command.createdBy(), Instant.now());
         repository.insert(doc);
+        events.publishEvent(new CorpusChangedEvent(documentId, CorpusChangedEvent.Change.INGESTED));
         log.info("Ingested '{}' ({}) as {} chunks for audience {}", doc.title(), documentId, chunks.size(), doc.audience());
         return doc;
     }
@@ -87,6 +92,7 @@ public class DocumentIngestionService {
         PolicyDocument doc = repository.findById(documentId).orElseThrow(() -> new DocumentNotFoundException(documentId));
         vectorStore.delete(new FilterExpressionBuilder().eq(DOCUMENT_ID_KEY, doc.id().toString()).build());
         repository.deleteById(doc.id());
+        events.publishEvent(new CorpusChangedEvent(doc.id(), CorpusChangedEvent.Change.DELETED));
     }
 
     List<Document> chunk(UUID documentId, IngestCommand command, String text) {

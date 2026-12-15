@@ -85,6 +85,13 @@ app:
     block-suspicious-questions: ${GUARD_BLOCK_QUESTIONS:true}
     # Redact instruction-like sentences found inside retrieved document text
     redact-suspicious-sources: true
+  rate-limit:
+    enabled: true
+    ask-requests-per-minute: ${ASK_RATE_LIMIT_PER_MINUTE:30}
+  cache:
+    enabled: ${ANSWER_CACHE_ENABLED:true}
+    ttl: 10m
+    max-entries: 1000
   ingestion:
     chunk-size-tokens: 350
   seed:

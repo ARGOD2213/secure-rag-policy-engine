@@ -1,0 +1,88 @@
+package io.github.argod2213.policyrag.web;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import io.github.argod2213.policyrag.access.AccessPolicy;
+import io.github.argod2213.policyrag.config.AppProperties;
+import io.github.argod2213.policyrag.rag.AnswerResponse;
+import io.github.argod2213.policyrag.rag.AnswerService;
+import io.github.argod2213.policyrag.rag.AskController;
+import io.github.argod2213.policyrag.rag.LlmAnswer;
+import io.github.argod2213.policyrag.security.AuthController;
+import io.github.argod2213.policyrag.security.CurrentUser;
+import io.github.argod2213.policyrag.security.RefreshTokenStore;
+import io.github.argod2213.policyrag.security.SecurityConfig;
+import io.github.argod2213.policyrag.security.TokenService;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
+import org.springframework.context.annotation.Import;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.MediaType;
+import org.springframework.test.context.ActiveProfiles;
+import org.springframework.test.context.TestPropertySource;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.web.servlet.MockMvc;
+
+import java.util.List;
+
+import static org.hamcrest.Matchers.matchesPattern;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+@WebMvcTest(controllers = {AuthController.class, AskController.class})
+@Import({SecurityConfig.class, TokenService.class, RefreshTokenStore.class, CurrentUser.class, AccessPolicy.class,
+        RateLimiter.class})
+@EnableConfigurationProperties(AppProperties.class)
+@ActiveProfiles("test")
+@TestPropertySource(properties = "app.rate-limit.ask-requests-per-minute=2")
+class AskRateLimitWebMvcTest {
+
+    @Autowired
+    MockMvc mvc;
+    @Autowired
+    ObjectMapper json;
+
+    @MockitoBean
+    AnswerService answerService;
+
+    @Test
+    void thirdQuestionWithinAMinuteGets429WithRetryAfterAndNoModelCall() throws Exception {
+        when(answerService.answer(anyString(), any(), any())).thenReturn(new AnswerResponse("q", "a", false,
+                LlmAnswer.Confidence.LOW, List.of(), 0, List.of()));
+        String alice = bearer("alice");
+
+        for (int i = 0; i < 2; i++) {
+            ask(alice).andExpect(status().isOk());
+        }
+        ask(alice)
+                .andExpect(status().isTooManyRequests())
+                .andExpect(header().string(HttpHeaders.RETRY_AFTER, matchesPattern("[1-9][0-9]?")))
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                .andExpect(jsonPath("$.status").value(429));
+
+        // Another user is not affected.
+        ask(bearer("hana")).andExpect(status().isOk());
+        verify(answerService, times(3)).answer(anyString(), any(), any());
+    }
+
+    private org.springframework.test.web.servlet.ResultActions ask(String bearer) throws Exception {
+        return mvc.perform(post("/api/ask").header(HttpHeaders.AUTHORIZATION, bearer)
+                .contentType(MediaType.APPLICATION_JSON).content("{\"question\":\"What is PTO?\"}"));
+    }
+
+    private String bearer(String user) throws Exception {
+        String body = mvc.perform(post("/api/auth/token").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"username\":\"" + user + "\",\"password\":\"password\"}"))
+                .andReturn().getResponse().getContentAsString();
+        return "Bearer " + json.readTree(body).get("accessToken").asText();
+    }
+}

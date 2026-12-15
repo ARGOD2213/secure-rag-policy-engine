@@ -221,6 +221,23 @@ class PolicyRagIT {
         assertThat(chatModel.calls()).isEqualTo(before);
     }
 
+    // ---- caching ----------------------------------------------------------------------------
+
+    @Test
+    void repeatedQuestionIsCachedPerAudienceSet() throws Exception {
+        String question = "Within how many days must expense claims be submitted?";
+        int before = chatModel.calls();
+
+        JsonNode first = ask("alice", question);
+        JsonNode second = ask("alice", "  within how many days must expense claims be submitted?  ");
+        assertThat(second.get("answer")).isEqualTo(first.get("answer"));
+        assertThat(chatModel.calls()).isEqualTo(before + 1);
+
+        // Same question, different roles: a separate cache entry, so a separate model call.
+        ask("hana", question);
+        assertThat(chatModel.calls()).isEqualTo(before + 2);
+    }
+
     // ---- prompt injection -------------------------------------------------------------------
 
     @Test

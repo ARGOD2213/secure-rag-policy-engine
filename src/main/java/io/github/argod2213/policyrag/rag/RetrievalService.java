@@ -35,7 +35,7 @@ public class RetrievalService {
     }
 
     public List<RetrievedChunk> retrieve(String question, Integer requestedTopK, Set<Audience> visible) {
-        int topK = Math.min(requestedTopK == null ? config.topK() : requestedTopK, config.maxTopK());
+        int topK = effectiveTopK(requestedTopK);
         SearchRequest request = SearchRequest.builder()
                 .query(question)
                 .topK(topK)
@@ -62,6 +62,11 @@ public class RetrievalService {
                     hit.getScore() == null ? 0.0 : hit.getScore()));
         }
         return chunks;
+    }
+
+    /** Requested topK, defaulted and capped at the configured maximum. */
+    public int effectiveTopK(Integer requestedTopK) {
+        return Math.min(requestedTopK == null ? config.topK() : requestedTopK, config.maxTopK());
     }
 
     private static int toInt(Object value) {

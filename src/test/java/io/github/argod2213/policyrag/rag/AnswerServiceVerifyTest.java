@@ -65,7 +65,8 @@ class AnswerServiceVerifyTest {
         ChatClient.Builder builder = mock(ChatClient.Builder.class);
         when(builder.build()).thenReturn(mock(ChatClient.class));
         AppProperties props = TestProperties.defaults();
-        return new AnswerService(mock(RetrievalService.class), new PromptFactory(), new PromptInjectionGuard(props), builder, props);
+        return new AnswerService(mock(RetrievalService.class), new PromptFactory(), new PromptInjectionGuard(props), builder,
+                new AnswerCache(props), props);
     }
 
     @Test

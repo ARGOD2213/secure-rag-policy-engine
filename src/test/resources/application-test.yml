@@ -11,3 +11,6 @@ app:
     jwt-secret: test-secret-test-secret-test-secret-0123456789
   rag:
     similarity-threshold: 0.1
+  rate-limit:
+    # The integration tests ask many questions as the same user
+    ask-requests-per-minute: 1000

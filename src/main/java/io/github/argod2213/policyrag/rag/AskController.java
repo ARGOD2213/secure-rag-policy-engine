@@ -1,6 +1,7 @@
 package io.github.argod2213.policyrag.rag;
 
 import io.github.argod2213.policyrag.security.CurrentUser;
+import io.github.argod2213.policyrag.web.RateLimiter;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
@@ -18,14 +19,18 @@ public class AskController {
 
     private final AnswerService answers;
     private final CurrentUser currentUser;
+    private final RateLimiter rateLimiter;
 
-    public AskController(AnswerService answers, CurrentUser currentUser) {
+    public AskController(AnswerService answers, CurrentUser currentUser, RateLimiter rateLimiter) {
         this.answers = answers;
         this.currentUser = currentUser;
+        this.rateLimiter = rateLimiter;
     }
 
+    /** Answers a question from the documents the caller may read. Limited per user (429 when exceeded). */
     @PostMapping("/ask")
     public AnswerResponse ask(@Valid @RequestBody AskRequest request, Authentication auth) {
+        rateLimiter.acquire(auth.getName());
         return answers.answer(request.question(), request.topK(), currentUser.visibleAudiences(auth));
     }
 

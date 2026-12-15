@@ -2,12 +2,21 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: ["**"]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -15,8 +24,19 @@ jobs:
           distribution: temurin
           java-version: "21"
           cache: maven
-      # Unit tests + Testcontainers integration tests (PostgreSQL/pgvector) + RAG evaluation set
+      # Unit + slice tests, then Testcontainers integration tests (PostgreSQL/pgvector) and the
+      # RAG evaluation set run with offline stand-in models. No API keys or secrets are needed.
       - name: Build and test
         run: mvn -B verify
+      - name: Upload test and evaluation reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports
+          path: |
+            target/surefire-reports/
+            target/failsafe-reports/
+            target/eval-report.json
+          if-no-files-found: ignore
       - name: Build Docker image
         run: docker build -t secure-rag-policy-engine:${{ github.sha }} .

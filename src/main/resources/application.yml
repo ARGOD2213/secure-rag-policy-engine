@@ -103,6 +103,10 @@ app:
   rate-limit:
     enabled: true
     ask-requests-per-minute: ${ASK_RATE_LIMIT_PER_MINUTE:30}
+  token-budget:
+    # Per-user model tokens (prompt + completion) per UTC day; the next question after it is used up gets 429
+    enabled: true
+    daily-tokens-per-user: ${DAILY_TOKEN_BUDGET_PER_USER:200000}
   cache:
     enabled: ${ANSWER_CACHE_ENABLED:true}
     ttl: 10m

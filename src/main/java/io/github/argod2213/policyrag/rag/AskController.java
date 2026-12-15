@@ -1,5 +1,6 @@
 package io.github.argod2213.policyrag.rag;
 
+import io.github.argod2213.policyrag.access.Audience;
 import io.github.argod2213.policyrag.security.CurrentUser;
 import io.github.argod2213.policyrag.web.RateLimiter;
 import jakarta.validation.Valid;
@@ -12,6 +13,8 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
+
+import java.util.Set;
 
 @RestController
 @RequestMapping("/api")
@@ -27,11 +30,19 @@ public class AskController {
         this.rateLimiter = rateLimiter;
     }
 
-    /** Answers a question from the documents the caller may read. Limited per user (429 when exceeded). */
+    /**
+     * Answers a question from the documents the caller may read.
+     * Limits per user: requests per minute (checked here) and model tokens per day (checked in
+     * AnswerService, only when the answer is not cached). Both answer 429 when exceeded.
+     */
     @PostMapping("/ask")
     public AnswerResponse ask(@Valid @RequestBody AskRequest request, Authentication auth) {
-        rateLimiter.acquire(auth.getName());
-        return answers.answer(request.question(), request.topK(), currentUser.visibleAudiences(auth));
+        String userName = auth.getName();
+        // Rate limit first: a rejected request costs no retrieval and no model tokens.
+        rateLimiter.acquire(userName);
+        // Audiences come from the verified token's roles, never from the request body.
+        Set<Audience> visible = currentUser.visibleAudiences(auth);
+        return answers.answer(request.question(), request.topK(), visible, userName);
     }
 
     public record AskRequest(@NotBlank @Size(max = 2000) String question,

@@ -57,6 +57,6 @@ class RateLimiterTest {
     private static AppProperties limit(boolean enabled, int perMinute) {
         AppProperties d = TestProperties.defaults();
         return new AppProperties(d.security(), d.rag(), d.ingestion(), d.seed(), d.guard(),
-                new AppProperties.RateLimit(enabled, perMinute), d.cache());
+                new AppProperties.RateLimit(enabled, perMinute), d.cache(), d.tokenBudget());
     }
 }

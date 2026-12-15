@@ -4,6 +4,7 @@ import io.github.argod2213.policyrag.access.Audience;
 import io.github.argod2213.policyrag.config.AppProperties;
 import io.github.argod2213.policyrag.support.ExtractiveChatModel;
 import io.github.argod2213.policyrag.support.TestProperties;
+import io.github.argod2213.policyrag.web.DailyTokenBudget;
 import org.junit.jupiter.api.Test;
 import org.springframework.ai.chat.client.ChatClient;
 
@@ -91,6 +92,6 @@ class AnswerServiceInjectionTest {
     private AnswerService service(AppProperties.Guard guardConfig) {
         AppProperties props = TestProperties.withGuard(guardConfig);
         return new AnswerService(retrieval, new PromptFactory(), new PromptInjectionGuard(props),
-                ChatClient.builder(model), new AnswerCache(props), props);
+                ChatClient.builder(model), new AnswerCache(props), new DailyTokenBudget(props), props);
     }
 }

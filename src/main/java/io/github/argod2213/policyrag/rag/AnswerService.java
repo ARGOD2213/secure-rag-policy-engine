@@ -3,9 +3,13 @@ package io.github.argod2213.policyrag.rag;
 import com.fasterxml.jackson.core.JacksonException;
 import io.github.argod2213.policyrag.access.Audience;
 import io.github.argod2213.policyrag.config.AppProperties;
+import io.github.argod2213.policyrag.web.DailyTokenBudget;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.chat.client.ChatClient;
+import org.springframework.ai.chat.client.ResponseEntity;
+import org.springframework.ai.chat.metadata.Usage;
+import org.springframework.ai.chat.model.ChatResponse;
 import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
@@ -47,26 +51,50 @@ public class AnswerService {
     private final PromptInjectionGuard guard;
     private final ChatClient chatClient;
     private final AnswerCache cache;
+    private final DailyTokenBudget tokenBudget;
     private final AppProperties.Rag config;
 
     public AnswerService(RetrievalService retrieval, PromptFactory prompts, PromptInjectionGuard guard,
-                         ChatClient.Builder chatClientBuilder, AnswerCache cache, AppProperties properties) {
+                         ChatClient.Builder chatClientBuilder, AnswerCache cache, DailyTokenBudget tokenBudget,
+                         AppProperties properties) {
         this.retrieval = retrieval;
         this.prompts = prompts;
         this.guard = guard;
         this.chatClient = chatClientBuilder.build();
         this.cache = cache;
+        this.tokenBudget = tokenBudget;
         this.config = properties.rag();
     }
 
-    /**
-     * API entry point. Looks in the answer cache first; on a miss runs the full pipeline. The cache
-     * key contains the caller's audiences, so users with different roles never share an answer.
-     */
+    /** Same as {@link #answer(String, Integer, Set, String)} without a user, so no token budget applies. */
     public AnswerResponse answer(String question, Integer topK, Set<Audience> visible) {
+        return answer(question, topK, visible, null);
+    }
+
+    /**
+     * API entry point. Looks in the answer cache first; on a miss runs the full pipeline and charges
+     * the model tokens to {@code userName}'s daily budget. The cache key contains the caller's
+     * audiences, so users with different roles never share an answer.
+     */
+    public AnswerResponse answer(String question, Integer topK, Set<Audience> visible, String userName) {
         int effectiveTopK = retrieval.effectiveTopK(topK);
         return cache.get(question, effectiveTopK, visible,
-                () -> answerWithContext(question, topK, visible).response());
+                () -> answerAndChargeUser(question, topK, visible, userName));
+    }
+
+    /**
+     * Runs only on a cache miss. A cached answer costs no model tokens, so it is served even when the
+     * user's daily budget is used up; only new work is refused.
+     */
+    private AnswerResponse answerAndChargeUser(String question, Integer topK, Set<Audience> visible, String userName) {
+        if (userName != null) {
+            tokenBudget.checkHasBudget(userName);   // 429 when today's budget is already used up
+        }
+        Result result = answerWithContext(question, topK, visible);
+        if (userName != null) {
+            tokenBudget.record(userName, result.modelTokens());
+        }
+        return result.response();
     }
 
     /**
@@ -78,7 +106,7 @@ public class AnswerService {
         PromptInjectionGuard.Scan questionScan = guard.scan(question);
         if (guard.blocksQuestion(questionScan)) {
             log.warn("Blocked question matching prompt-injection rules {}", questionScan.rules());
-            return new Result(blockedResponse(question, questionScan), List.of());
+            return new Result(blockedResponse(question, questionScan), List.of(), 0);
         }
 
         // Step 2: retrieval. The audience filter runs inside SQL, so restricted chunks never get here.
@@ -86,7 +114,7 @@ public class AnswerService {
 
         // Step 3: nothing the caller may see is relevant -> abstain without calling the model.
         if (chunks.isEmpty()) {
-            return new Result(AnswerResponse.notFound(question, 0, List.of()), chunks);
+            return new Result(AnswerResponse.notFound(question, 0, List.of()), chunks, 0);
         }
 
         List<String> warnings = new ArrayList<>();
@@ -99,9 +127,9 @@ public class AnswerService {
         List<RetrievedChunk> safeChunks = sanitizeChunks(chunks, warnings);
 
         // Step 5: model call with structured output.
-        LlmAnswer llmAnswer;
+        ModelReply reply;
         try {
-            llmAnswer = callModel(question, safeChunks);
+            reply = callModel(question, safeChunks);
         } catch (RuntimeException e) {
             if (!isUnparseableOutput(e)) {
                 // Provider down, timeout or quota. Answering "not found" would be a wrong answer,
@@ -111,18 +139,20 @@ public class AnswerService {
             // The model answered, but not in the required JSON shape: fail closed.
             log.warn("Model output did not match the answer schema: {}", e.getMessage());
             warnings.add("model output did not match the answer schema");
-            return new Result(AnswerResponse.notFound(question, chunks.size(), warnings), chunks);
+            return new Result(AnswerResponse.notFound(question, chunks.size(), warnings), chunks, 0);
         }
+        LlmAnswer llmAnswer = reply.answer();
 
         // Step 6: a model that repeats its instructions was talked into it; do not show that.
         if (llmAnswer != null && guard.leaksSystemPrompt(llmAnswer.answer(), prompts.systemPrompt())) {
             log.warn("Model output repeated the system prompt; answer withheld");
             warnings.add("answer withheld: it repeated the assistant's instructions");
-            return new Result(AnswerResponse.notFound(question, chunks.size(), warnings), chunks);
+            return new Result(AnswerResponse.notFound(question, chunks.size(), warnings), chunks, reply.tokensUsed());
         }
 
         // Step 7: keep only citations that point at chunks we actually retrieved for this caller.
-        return new Result(verify(question, llmAnswer, safeChunks, warnings), chunks);
+        AnswerResponse verified = verify(question, llmAnswer, safeChunks, warnings);
+        return new Result(verified, chunks, reply.tokensUsed());
     }
 
     private AnswerResponse blockedResponse(String question, PromptInjectionGuard.Scan questionScan) {
@@ -146,16 +176,38 @@ public class AnswerService {
 
     /**
      * Sends the grounding prompt and asks Spring AI to parse the reply into {@link LlmAnswer}.
-     * {@code entity(...)} adds a JSON schema to the prompt and converts the reply with Jackson.
+     * {@code responseEntity(...)} adds a JSON schema to the prompt, converts the reply with Jackson
+     * and also gives back the raw {@link ChatResponse}, which carries the token usage.
      */
-    private LlmAnswer callModel(String question, List<RetrievedChunk> safeChunks) {
+    private ModelReply callModel(String question, List<RetrievedChunk> safeChunks) {
         String systemPrompt = prompts.systemPrompt();
         String userPrompt = prompts.userPrompt(guard.sanitizeQuestion(question), safeChunks);
-        return chatClient.prompt()
+        ResponseEntity<ChatResponse, LlmAnswer> response = chatClient.prompt()
                 .system(systemPrompt)
                 .user(userPrompt)
                 .call()
-                .entity(LlmAnswer.class);
+                .responseEntity(LlmAnswer.class);
+        long tokensUsed = tokensUsed(response.getResponse(), systemPrompt, userPrompt, response.getEntity());
+        return new ModelReply(response.getEntity(), tokensUsed);
+    }
+
+    /**
+     * Tokens one call used, for the daily budget. Uses the number the provider reports (OpenAI and
+     * Ollama both report prompt + completion tokens). When the provider reports nothing, estimates
+     * about 4 characters per token, so the budget still applies.
+     */
+    static long tokensUsed(ChatResponse response, String systemPrompt, String userPrompt, LlmAnswer answer) {
+        if (response != null && response.getMetadata() != null) {
+            Usage usage = response.getMetadata().getUsage();
+            if (usage != null && usage.getTotalTokens() != null && usage.getTotalTokens() > 0) {
+                return usage.getTotalTokens();
+            }
+        }
+        long characters = systemPrompt.length() + userPrompt.length();
+        if (answer != null && answer.answer() != null) {
+            characters = characters + answer.answer().length();
+        }
+        return Math.max(1, characters / 4);
     }
 
     /** True when the failure was Jackson failing to parse the model's reply (bad output, not an outage). */
@@ -293,7 +345,14 @@ public class AnswerService {
         return singleLine.substring(0, maxChars) + "...";
     }
 
-    /** The answer plus the chunks retrieved for it (the evaluator needs both). */
-    public record Result(AnswerResponse response, List<RetrievedChunk> retrieved) {
+    /**
+     * The answer, the chunks retrieved for it (the evaluator needs both), and the model tokens the
+     * request used (0 when the model was not called).
+     */
+    public record Result(AnswerResponse response, List<RetrievedChunk> retrieved, long modelTokens) {
+    }
+
+    /** What one model call returned: the parsed answer and the tokens it cost. */
+    private record ModelReply(LlmAnswer answer, long tokensUsed) {
     }
 }

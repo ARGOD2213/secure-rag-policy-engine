@@ -41,6 +41,14 @@ public class ApiExceptionHandler extends ResponseEntityExceptionHandler {
                 .body(problem);
     }
 
+    @ExceptionHandler(TokenBudgetExceededException.class)
+    ResponseEntity<ProblemDetail> tokenBudgetExceeded(TokenBudgetExceededException e) {
+        ProblemDetail problem = ProblemDetail.forStatusAndDetail(HttpStatus.TOO_MANY_REQUESTS, e.getMessage());
+        return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
+                .header(HttpHeaders.RETRY_AFTER, String.valueOf(e.retryAfterSeconds()))
+                .body(problem);
+    }
+
     @ExceptionHandler(ModelUnavailableException.class)
     ResponseEntity<ProblemDetail> modelUnavailable(ModelUnavailableException e) {
         log.error("Chat model call failed", e);

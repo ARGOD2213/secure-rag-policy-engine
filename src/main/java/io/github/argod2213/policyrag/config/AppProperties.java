@@ -25,7 +25,8 @@ public record AppProperties(@Valid @NotNull Security security,
                             @Valid @NotNull Seed seed,
                             @Valid @DefaultValue Guard guard,
                             @Valid @DefaultValue RateLimit rateLimit,
-                            @Valid @DefaultValue AnswerCache cache) {
+                            @Valid @DefaultValue AnswerCache cache,
+                            @Valid @DefaultValue TokenBudget tokenBudget) {
 
     public record Security(
             @NotBlank @Size(min = 32, message = "app.security.jwt-secret must be at least 32 characters (256 bits)")
@@ -68,6 +69,11 @@ public record AppProperties(@Valid @NotNull Security security,
     /** Per-user limit on {@code POST /api/ask}, the endpoint that costs model tokens. */
     public record RateLimit(@DefaultValue("true") boolean enabled,
                             @Min(1) @DefaultValue("30") int askRequestsPerMinute) {
+    }
+
+    /** Per-user daily limit on model tokens (prompt + completion), see {@code DailyTokenBudget}. */
+    public record TokenBudget(@DefaultValue("true") boolean enabled,
+                              @Min(1) @DefaultValue("200000") long dailyTokensPerUser) {
     }
 
     /** In-process answer cache, keyed by question and the caller's visible audiences. */

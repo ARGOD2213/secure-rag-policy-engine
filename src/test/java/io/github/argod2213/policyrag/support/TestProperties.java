@@ -23,6 +23,7 @@ public final class TestProperties {
                 new AppProperties.Seed(false, "classpath:seed/*.md"),
                 guard,
                 new AppProperties.RateLimit(true, 30),
-                new AppProperties.AnswerCache(true, Duration.ofMinutes(10), 1000));
+                new AppProperties.AnswerCache(true, Duration.ofMinutes(10), 1000),
+                new AppProperties.TokenBudget(true, 200_000));
     }
 }

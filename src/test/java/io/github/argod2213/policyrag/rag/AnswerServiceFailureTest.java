@@ -3,6 +3,7 @@ package io.github.argod2213.policyrag.rag;
 import io.github.argod2213.policyrag.access.Audience;
 import io.github.argod2213.policyrag.config.AppProperties;
 import io.github.argod2213.policyrag.support.TestProperties;
+import io.github.argod2213.policyrag.web.DailyTokenBudget;
 import org.junit.jupiter.api.Test;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.ai.chat.messages.AssistantMessage;
@@ -79,7 +80,7 @@ class AnswerServiceFailureTest {
                 "Remote Work Policy", Audience.EMPLOYEE, 0, "Employees may work remotely up to 3 days per week.", 0.9)));
         AppProperties props = TestProperties.defaults();
         return new AnswerService(retrieval, new PromptFactory(), new PromptInjectionGuard(props),
-                ChatClient.builder(model), new AnswerCache(props), props);
+                ChatClient.builder(model), new AnswerCache(props), new DailyTokenBudget(props), props);
     }
 
     private static ChatResponse reply(String text) {

@@ -103,6 +103,7 @@ class AnswerCacheTest {
 
     private static AppProperties withCache(AppProperties.AnswerCache cacheConfig) {
         AppProperties d = TestProperties.defaults();
-        return new AppProperties(d.security(), d.rag(), d.ingestion(), d.seed(), d.guard(), d.rateLimit(), cacheConfig);
+        return new AppProperties(d.security(), d.rag(), d.ingestion(), d.seed(), d.guard(), d.rateLimit(), cacheConfig,
+                d.tokenBudget());
     }
 }

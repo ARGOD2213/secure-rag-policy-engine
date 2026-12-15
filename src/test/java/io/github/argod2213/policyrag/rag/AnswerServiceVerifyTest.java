@@ -3,6 +3,7 @@ package io.github.argod2213.policyrag.rag;
 import io.github.argod2213.policyrag.access.Audience;
 import io.github.argod2213.policyrag.config.AppProperties;
 import io.github.argod2213.policyrag.support.TestProperties;
+import io.github.argod2213.policyrag.web.DailyTokenBudget;
 import org.junit.jupiter.api.Test;
 import org.springframework.ai.chat.client.ChatClient;
 
@@ -66,7 +67,7 @@ class AnswerServiceVerifyTest {
         when(builder.build()).thenReturn(mock(ChatClient.class));
         AppProperties props = TestProperties.defaults();
         return new AnswerService(mock(RetrievalService.class), new PromptFactory(), new PromptInjectionGuard(props), builder,
-                new AnswerCache(props), props);
+                new AnswerCache(props), new DailyTokenBudget(props), props);
     }
 
     @Test

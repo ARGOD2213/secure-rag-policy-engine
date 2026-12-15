@@ -14,3 +14,5 @@ app:
   rate-limit:
     # The integration tests ask many questions as the same user
     ask-requests-per-minute: 1000
+  token-budget:
+    daily-tokens-per-user: 100000000

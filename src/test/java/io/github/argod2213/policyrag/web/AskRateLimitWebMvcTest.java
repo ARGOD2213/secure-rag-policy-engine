@@ -24,6 +24,7 @@ import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 
+import java.time.Duration;
 import java.util.List;
 
 import static org.hamcrest.Matchers.matchesPattern;
@@ -56,7 +57,7 @@ class AskRateLimitWebMvcTest {
 
     @Test
     void thirdQuestionWithinAMinuteGets429WithRetryAfterAndNoModelCall() throws Exception {
-        when(answerService.answer(anyString(), any(), any())).thenReturn(new AnswerResponse("q", "a", false,
+        when(answerService.answer(anyString(), any(), any(), anyString())).thenReturn(new AnswerResponse("q", "a", false,
                 LlmAnswer.Confidence.LOW, List.of(), 0, List.of()));
         String alice = bearer("alice");
 
@@ -71,7 +72,20 @@ class AskRateLimitWebMvcTest {
 
         // Another user is not affected.
         ask(bearer("hana")).andExpect(status().isOk());
-        verify(answerService, times(3)).answer(anyString(), any(), any());
+        verify(answerService, times(3)).answer(anyString(), any(), any(), anyString());
+    }
+
+    @Test
+    void exhaustedDailyTokenBudgetGets429WithRetryAfterUntilMidnight() throws Exception {
+        when(answerService.answer(anyString(), any(), any(), anyString()))
+                .thenThrow(new TokenBudgetExceededException(1000, Duration.ofHours(5)));
+
+        // felix: a user the request-rate test above does not use, so only the token budget applies.
+        ask(bearer("felix"))
+                .andExpect(status().isTooManyRequests())
+                .andExpect(header().string(HttpHeaders.RETRY_AFTER, "18000"))
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                .andExpect(jsonPath("$.detail").value(org.hamcrest.Matchers.containsString("token budget")));
     }
 
     private org.springframework.test.web.servlet.ResultActions ask(String bearer) throws Exception {

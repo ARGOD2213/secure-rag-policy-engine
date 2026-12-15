@@ -225,7 +225,7 @@ class ApiSecurityWebMvcTest {
 
     @Test
     void askUsesAudiencesFromTheTokenNotFromTheRequest() throws Exception {
-        when(answerService.answer(anyString(), any(), any())).thenReturn(new AnswerResponse("q", "a", false,
+        when(answerService.answer(anyString(), any(), any(), anyString())).thenReturn(new AnswerResponse("q", "a", false,
                 LlmAnswer.Confidence.LOW, List.of(), 0, List.of()));
 
         // An "audience" field in the body is ignored: only the token's roles count.
@@ -235,7 +235,7 @@ class ApiSecurityWebMvcTest {
                 .andExpect(status().isOk());
 
         verify(answerService).answer(eq("What is the close calendar?"), isNull(),
-                eq(Set.copyOf(EnumSet.of(Audience.PUBLIC, Audience.EMPLOYEE, Audience.FINANCE))));
+                eq(Set.copyOf(EnumSet.of(Audience.PUBLIC, Audience.EMPLOYEE, Audience.FINANCE))), eq("felix"));
     }
 
     @Test

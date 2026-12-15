@@ -36,18 +36,18 @@ flowchart LR
     U[Client] -- "POST /api/auth/token<br/>/refresh, /logout" --> AUTH[AuthController<br/>TokenService<br/>RefreshTokenStore]
     U -- "Bearer JWT<br/>POST /api/ask" --> ASK[AskController]
     ASK --> RL[RateLimiter<br/>requests / minute]
-    ASK --> CU[CurrentUser + AccessPolicy<br/>roles -> audiences]
+    ASK --> CU["CurrentUser + AccessPolicy<br/>roles -> audiences"]
     ASK --> AS[AnswerService]
     AS --> CACHE{AnswerCache<br/>question + audiences}
     CACHE -- miss --> BUD[DailyTokenBudget<br/>tokens / day]
     AS --> GUARD[PromptInjectionGuard]
     AS --> RS[RetrievalService]
-    RS -- "vector search<br/>audience IN (...)" --> DB[(PostgreSQL<br/>vector_store + policy_document)]
+    RS -- "vector search<br/>audience IN (...)" --> DB[("PostgreSQL<br/>vector_store + policy_document")]
     RS --> KS[KeywordSearch] -- "full-text search<br/>audience IN (...)" --> DB
     RS --> HR[HybridRanker<br/>RRF merge]
     AS -- "PromptFactory<br/>JSON schema" --> LLM[LLM<br/>OpenAI / Ollama]
     ADM[Admin] -- "POST /api/documents" --> DC[DocumentController]
-    DC --> ING[DocumentIngestionService<br/>Tika -> chunk -> embed]
+    DC --> ING["DocumentIngestionService<br/>Tika -> chunk -> embed"]
     ING --> DB
     ING -. "CorpusChangedEvent<br/>after commit" .-> CACHE
 ```
@@ -525,7 +525,35 @@ the JaCoCo report.
 
 ---
 
-## 8. Not implemented / known limits
+## 8. Glossary (plain words)
+
+| Term | Meaning in this project |
+|---|---|
+| **RAG** | Retrieve relevant passages first, then let the LLM answer only from them |
+| **Chunk** | A ~350-token piece of a document; the unit that is embedded, searched and cited |
+| **Embedding** | A list of numbers representing the meaning of a text; similar meaning = similar direction |
+| **Cosine similarity / distance** | How close two embeddings point; similarity = 1 - distance |
+| **HNSW** | The graph index pgvector uses to find nearest embeddings fast (approximate) |
+| **Top-K** | How many chunks are retrieved per question (default 5, max 10) |
+| **Hybrid search / RRF** | Vector search + keyword search, merged by rank position (Reciprocal Rank Fusion) |
+| **Audience** | Who a document is for (PUBLIC, EMPLOYEE, HR, FINANCE, LEGAL); roles unlock audiences |
+| **Push-down filter** | The access condition runs inside the SQL query, so restricted rows never leave the database |
+| **Defense in depth** | A second check (`AccessPolicy.canSee()`) in case the first one is ever misconfigured |
+| **Grounded** | The answer has at least one verified citation |
+| **Abstain** | Answer "not found" instead of guessing |
+| **Prompt injection** | Text (in a question or a document) that tries to give the model new instructions |
+| **Structured output** | The model must reply in a fixed JSON schema (`LlmAnswer`) that the server parses |
+| **Idempotent** | Repeating a request has the same effect as doing it once (e.g. logout, re-uploading the same file -> 409) |
+| **Race condition** | Two requests interleave and produce a wrong result (e.g. two uploads of one file both stored) |
+| **Atomic operation** | One step no other thread can interrupt (`putIfAbsent`, `computeIfAbsent`, a unique-index insert) |
+| **Optimistic / pessimistic locking** | Version-check-on-write vs. lock-before-read. Neither is used here; the unique index and in-memory atomic operations cover the races this project has |
+| **Transaction** | A group of DB writes that commit together or roll back together (`@Transactional` on ingest and delete) |
+| **JWT, `jti`, `token_use`** | Signed token; its unique id; a claim telling access and refresh tokens apart |
+| **Token rotation** | Each refresh returns a new refresh token and invalidates the old one |
+| **Token bucket** | Rate-limit algorithm: N tokens refill per minute, each request takes one |
+| **Problem details** | Standard JSON error body (RFC 9457) with `status`, `title`, `detail` |
+
+## 9. Not implemented / known limits
 
 - **Single instance state.** Rate-limit buckets, daily token counters, the answer cache and used refresh-token ids
   live in memory: per instance and lost on restart. With N instances the effective limits are N times higher.

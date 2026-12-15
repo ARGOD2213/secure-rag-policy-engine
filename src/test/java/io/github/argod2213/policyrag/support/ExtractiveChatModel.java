@@ -54,10 +54,14 @@ public class ExtractiveChatModel implements ChatModel {
     @Override
     public ChatResponse call(Prompt prompt) {
         calls.incrementAndGet();
-        String user = prompt.getInstructions().stream()
-                .filter(m -> m.getMessageType() == MessageType.USER)
-                .map(Message::getText)
-                .reduce("", (a, b) -> a + "\n" + b);
+        // Join the text of all user messages (the system prompt is ignored by this stand-in).
+        StringBuilder userText = new StringBuilder();
+        for (Message message : prompt.getInstructions()) {
+            if (message.getMessageType() == MessageType.USER) {
+                userText.append('\n').append(message.getText());
+            }
+        }
+        String user = userText.toString();
         lastUserPrompt = user;
 
         LlmAnswer hijacked = obeyInjectedInstructions(user);
@@ -87,10 +91,14 @@ public class ExtractiveChatModel implements ChatModel {
 
         boolean answerable = bestSentence != null && bestOverlap >= 2
                 && bestOverlap >= Math.ceil(questionTerms.size() / 2.0);
-        LlmAnswer answer = answerable
-                ? new LlmAnswer(bestSentence + " [" + bestSource + "]", List.of(bestSource), true, LlmAnswer.Confidence.HIGH)
-                : new LlmAnswer("The documents available to you do not cover this question.", List.of(), false,
-                LlmAnswer.Confidence.LOW);
+        LlmAnswer answer;
+        if (answerable) {
+            answer = new LlmAnswer(bestSentence + " [" + bestSource + "]", List.of(bestSource), true,
+                    LlmAnswer.Confidence.HIGH);
+        } else {
+            answer = new LlmAnswer("The documents available to you do not cover this question.", List.of(), false,
+                    LlmAnswer.Confidence.LOW);
+        }
         return respond(answer);
     }
 

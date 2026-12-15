@@ -2,6 +2,9 @@ package io.github.argod2213.policyrag.web;
 
 import io.github.argod2213.policyrag.document.DocumentNotFoundException;
 import io.github.argod2213.policyrag.document.DuplicateDocumentException;
+import io.github.argod2213.policyrag.rag.ModelUnavailableException;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ProblemDetail;
@@ -14,6 +17,8 @@ import org.springframework.web.servlet.mvc.method.annotation.ResponseEntityExcep
 @RestControllerAdvice
 public class ApiExceptionHandler extends ResponseEntityExceptionHandler {
 
+    private static final Logger log = LoggerFactory.getLogger(ApiExceptionHandler.class);
+
     @ExceptionHandler(DocumentNotFoundException.class)
     ProblemDetail notFound(DocumentNotFoundException e) {
         return ProblemDetail.forStatusAndDetail(HttpStatus.NOT_FOUND, e.getMessage());
@@ -22,7 +27,9 @@ public class ApiExceptionHandler extends ResponseEntityExceptionHandler {
     @ExceptionHandler(DuplicateDocumentException.class)
     ProblemDetail duplicate(DuplicateDocumentException e) {
         ProblemDetail problem = ProblemDetail.forStatusAndDetail(HttpStatus.CONFLICT, e.getMessage());
-        problem.setProperty("existingDocumentId", e.existingId());
+        if (e.existingId() != null) {
+            problem.setProperty("existingDocumentId", e.existingId());
+        }
         return problem;
     }
 
@@ -32,6 +39,14 @@ public class ApiExceptionHandler extends ResponseEntityExceptionHandler {
         return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
                 .header(HttpHeaders.RETRY_AFTER, String.valueOf(e.retryAfterSeconds()))
                 .body(problem);
+    }
+
+    @ExceptionHandler(ModelUnavailableException.class)
+    ResponseEntity<ProblemDetail> modelUnavailable(ModelUnavailableException e) {
+        log.error("Chat model call failed", e);
+        return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                .header(HttpHeaders.RETRY_AFTER, "10")
+                .body(ProblemDetail.forStatusAndDetail(HttpStatus.SERVICE_UNAVAILABLE, e.getMessage()));
     }
 
     @ExceptionHandler(IllegalArgumentException.class)

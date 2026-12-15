@@ -75,7 +75,10 @@ public class AnswerCache {
         }
         long startedAt = generation.get();
         AnswerResponse fresh = loader.get();
-        store(key, fresh, startedAt);
+        // Answers with security or quality warnings are not reused: they are rare and worth recomputing.
+        if (fresh.warnings().isEmpty()) {
+            store(key, fresh, startedAt);
+        }
         return fresh;
     }
 

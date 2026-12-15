@@ -16,7 +16,19 @@ spring:
     multipart:
       max-file-size: 20MB
       max-request-size: 20MB
+  http:
+    client:
+      # Bound how long a request thread waits on the model provider
+      connect-timeout: 5s
+      read-timeout: 60s
   ai:
+    retry:
+      # Spring AI retries transient provider errors (5xx, 429). Keep it short for interactive calls.
+      max-attempts: 3
+      backoff:
+        initial-interval: 1s
+        multiplier: 2
+        max-interval: 4s
     # Pick the model provider: "openai" (default) or "ollama" (local, free).
     model:
       chat: ${AI_PROVIDER:openai}

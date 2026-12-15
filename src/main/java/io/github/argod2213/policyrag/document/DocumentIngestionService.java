@@ -12,6 +12,7 @@ import org.springframework.ai.vectorstore.VectorStore;
 import org.springframework.ai.vectorstore.filter.FilterExpressionBuilder;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.core.io.ByteArrayResource;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -63,6 +64,15 @@ public class DocumentIngestionService {
                 .build();
     }
 
+    /**
+     * Extracts, chunks, records and embeds a document in one transaction.
+     *
+     * <p>The catalogue row is inserted <i>before</i> the (slow, paid) embedding call. Its unique
+     * content hash makes a concurrent upload of the same file wait on the first transaction and then
+     * fail with 409, instead of both uploads embedding and storing duplicate chunks. If embedding
+     * fails, the row and any chunks roll back together, so the catalogue never lists a document
+     * without vectors. The trade-off is that a database connection is held during the embedding call.
+     */
     @Transactional
     public PolicyDocument ingest(IngestCommand command) {
         String sha = sha256(command.content());
@@ -77,11 +87,15 @@ public class DocumentIngestionService {
 
         UUID documentId = UUID.randomUUID();
         List<Document> chunks = chunk(documentId, command, text);
-        vectorStore.add(chunks);
-
         PolicyDocument doc = new PolicyDocument(documentId, command.title(), command.audience(), command.sourceName(),
                 command.contentType(), sha, chunks.size(), command.createdBy(), Instant.now());
-        repository.insert(doc);
+        try {
+            repository.insert(doc);
+        } catch (DuplicateKeyException e) {
+            // Lost the race against a concurrent upload of the same content.
+            throw new DuplicateDocumentException(null);
+        }
+        vectorStore.add(chunks);
         events.publishEvent(new CorpusChangedEvent(documentId, CorpusChangedEvent.Change.INGESTED));
         log.info("Ingested '{}' ({}) as {} chunks for audience {}", doc.title(), documentId, chunks.size(), doc.audience());
         return doc;

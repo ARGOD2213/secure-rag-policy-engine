@@ -4,6 +4,9 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.argod2213.policyrag.access.AccessPolicy;
 import io.github.argod2213.policyrag.access.Audience;
+import io.github.argod2213.policyrag.document.DocumentIngestionService;
+import io.github.argod2213.policyrag.document.DuplicateDocumentException;
+import io.github.argod2213.policyrag.document.PolicyDocument;
 import io.github.argod2213.policyrag.eval.EvalCase;
 import io.github.argod2213.policyrag.eval.EvalReport;
 import io.github.argod2213.policyrag.eval.EvalService;
@@ -18,14 +21,22 @@ import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMock
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.annotation.Import;
 import org.springframework.http.MediaType;
+import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.web.servlet.MockMvc;
 
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
@@ -59,6 +70,10 @@ class PolicyRagIT {
     ExtractiveChatModel chatModel;
     @Autowired
     KeywordSearch keywordSearch;
+    @Autowired
+    DocumentIngestionService ingestionService;
+    @Autowired
+    JdbcClient jdbc;
 
     // ---- authentication ----------------------------------------------------------------------
 
@@ -201,6 +216,41 @@ class PolicyRagIT {
 
         assertThat(ask("alice", "Who must register their itinerary with the legal desk?").get("grounded").asBoolean())
                 .isFalse();
+    }
+
+    @Test
+    void concurrentUploadsOfTheSameFileStoreItOnce() throws Exception {
+        byte[] content = "Desk booking: hot desks are released at 10:00 if nobody has checked in.".getBytes();
+        CountDownLatch start = new CountDownLatch(1);
+        List<Callable<Object>> uploads = List.of(() -> upload(content, start), () -> upload(content, start));
+        List<Object> outcomes = new ArrayList<>();
+        try (ExecutorService pool = Executors.newFixedThreadPool(2)) {
+            List<Future<Object>> futures = uploads.stream().map(pool::submit).toList();
+            start.countDown();
+            for (Future<Object> f : futures) {
+                outcomes.add(f.get());
+            }
+        }
+
+        List<PolicyDocument> stored = outcomes.stream()
+                .filter(PolicyDocument.class::isInstance).map(PolicyDocument.class::cast).toList();
+        assertThat(stored).hasSize(1);
+        assertThat(outcomes).filteredOn(DuplicateDocumentException.class::isInstance).hasSize(1);
+        UUID id = stored.getFirst().id();
+        long chunks = jdbc.sql("SELECT count(*) FROM vector_store WHERE metadata->>'document_id' = :id")
+                .param("id", id.toString()).query(Long.class).single();
+        assertThat(chunks).isEqualTo(stored.getFirst().chunkCount());
+        ingestionService.delete(id);
+    }
+
+    private Object upload(byte[] content, CountDownLatch start) throws InterruptedException {
+        start.await();
+        try {
+            return ingestionService.ingest(new DocumentIngestionService.IngestCommand("Desk Booking", Audience.EMPLOYEE,
+                    "desk-booking.txt", "text/plain", content, "admin"));
+        } catch (DuplicateDocumentException e) {
+            return e;
+        }
     }
 
     // ---- evaluation -------------------------------------------------------------------------

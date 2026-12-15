@@ -89,11 +89,23 @@ public class AnswerService {
             }
         }
 
-        LlmAnswer llm = chatClient.prompt()
-                .system(prompts.systemPrompt())
-                .user(prompts.userPrompt(guard.sanitizeQuestion(question), safeChunks))
-                .call()
-                .entity(LlmAnswer.class);
+        LlmAnswer llm;
+        try {
+            llm = chatClient.prompt()
+                    .system(prompts.systemPrompt())
+                    .user(prompts.userPrompt(guard.sanitizeQuestion(question), safeChunks))
+                    .call()
+                    .entity(LlmAnswer.class);
+        } catch (RuntimeException e) {
+            if (!isUnparseableOutput(e)) {
+                // Provider down, timeout or quota: the caller should retry, not get a wrong "not found".
+                throw new ModelUnavailableException(e);
+            }
+            // The model answered but not in the required JSON shape: fail closed.
+            log.warn("Model output did not match the answer schema: {}", e.getMessage());
+            warnings.add("model output did not match the answer schema");
+            return new Result(AnswerResponse.notFound(question, chunks.size(), warnings), chunks);
+        }
 
         if (llm != null && guard.leaksSystemPrompt(llm.answer(), prompts.systemPrompt())) {
             log.warn("Model output repeated the system prompt; answer withheld");
@@ -105,6 +117,15 @@ public class AnswerService {
 
     AnswerResponse verify(String question, LlmAnswer llm, List<RetrievedChunk> chunks) {
         return verify(question, llm, chunks, List.of());
+    }
+
+    private static boolean isUnparseableOutput(Throwable e) {
+        for (Throwable t = e; t != null; t = t.getCause() == t ? null : t.getCause()) {
+            if (t instanceof com.fasterxml.jackson.core.JacksonException) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

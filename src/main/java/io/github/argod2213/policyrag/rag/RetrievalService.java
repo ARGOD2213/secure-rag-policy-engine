@@ -16,8 +16,10 @@ import java.util.List;
 import java.util.Set;
 
 /**
- * Role-aware semantic retrieval. The audience filter is applied inside the pgvector query, so
- * restricted chunks are never even returned to the application, let alone sent to the LLM.
+ * Role-aware hybrid retrieval: pgvector cosine similarity plus PostgreSQL full-text search, fused with
+ * Reciprocal Rank Fusion. The audience filter is applied inside both SQL queries, so restricted
+ * chunks are never even returned to the application, let alone sent to the LLM. Every hit is
+ * re-checked afterwards as defense in depth.
  */
 @Service
 public class RetrievalService {
@@ -25,25 +27,33 @@ public class RetrievalService {
     private static final Logger log = LoggerFactory.getLogger(RetrievalService.class);
 
     private final VectorStore vectorStore;
+    private final KeywordSearch keywordSearch;
     private final AccessPolicy accessPolicy;
     private final AppProperties.Rag config;
 
-    public RetrievalService(VectorStore vectorStore, AccessPolicy accessPolicy, AppProperties properties) {
+    public RetrievalService(VectorStore vectorStore, KeywordSearch keywordSearch, AccessPolicy accessPolicy,
+                            AppProperties properties) {
         this.vectorStore = vectorStore;
+        this.keywordSearch = keywordSearch;
         this.accessPolicy = accessPolicy;
         this.config = properties.rag();
     }
 
     public List<RetrievedChunk> retrieve(String question, Integer requestedTopK, Set<Audience> visible) {
         int topK = effectiveTopK(requestedTopK);
+        // With hybrid search on, fetch more candidates from each side and let RRF pick the best topK.
+        int candidates = config.hybridSearch() ? topK * 2 : topK;
         SearchRequest request = SearchRequest.builder()
                 .query(question)
-                .topK(topK)
+                .topK(candidates)
                 .similarityThreshold(config.similarityThreshold())
                 .filterExpression(accessPolicy.filterFor(visible))
                 .build();
 
         List<Document> hits = vectorStore.similaritySearch(request);
+        if (config.hybridSearch()) {
+            hits = HybridRanker.fuse(hits, keywordSearch.search(question, visible, candidates), config.rrfK(), topK);
+        }
         List<RetrievedChunk> chunks = new ArrayList<>(hits.size());
         for (Document hit : hits) {
             if (!accessPolicy.canSee(hit, visible)) {

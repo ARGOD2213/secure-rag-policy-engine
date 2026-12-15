@@ -7,6 +7,7 @@ import io.github.argod2213.policyrag.access.Audience;
 import io.github.argod2213.policyrag.eval.EvalCase;
 import io.github.argod2213.policyrag.eval.EvalReport;
 import io.github.argod2213.policyrag.eval.EvalService;
+import io.github.argod2213.policyrag.rag.KeywordSearch;
 import io.github.argod2213.policyrag.rag.RetrievalService;
 import io.github.argod2213.policyrag.rag.RetrievedChunk;
 import io.github.argod2213.policyrag.support.ExtractiveChatModel;
@@ -56,6 +57,8 @@ class PolicyRagIT {
     AccessPolicy accessPolicy;
     @Autowired
     ExtractiveChatModel chatModel;
+    @Autowired
+    KeywordSearch keywordSearch;
 
     // ---- authentication ----------------------------------------------------------------------
 
@@ -109,6 +112,15 @@ class PolicyRagIT {
                         .allSatisfy(ch -> assertThat(visible).contains(ch.audience()));
             }
         }
+    }
+
+    @Test
+    void keywordHalfOfHybridSearchAppliesTheAudienceFilterInSql() {
+        String question = "salary band L3 Senior Engineer";
+        assertThat(keywordSearch.search(question, accessPolicy.visibleAudiences(List.of("EMPLOYEE")), 10)).isEmpty();
+        assertThat(keywordSearch.search(question, accessPolicy.visibleAudiences(List.of("HR")), 10))
+                .extracting(d -> d.getMetadata().get("title"))
+                .contains("Compensation Bands and Salary Review");
     }
 
     // ---- grounded Q&A -----------------------------------------------------------------------

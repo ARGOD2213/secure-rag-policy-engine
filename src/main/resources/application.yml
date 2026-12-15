@@ -79,6 +79,11 @@ app:
     top-k: 5
     max-top-k: 10
     similarity-threshold: ${RAG_SIMILARITY_THRESHOLD:0.3}
+  guard:
+    # Refuse questions that match prompt-injection rules before retrieval or any model call
+    block-suspicious-questions: ${GUARD_BLOCK_QUESTIONS:true}
+    # Redact instruction-like sentences found inside retrieved document text
+    redact-suspicious-sources: true
   ingestion:
     chunk-size-tokens: 350
   seed:

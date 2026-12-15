@@ -23,18 +23,32 @@ import java.util.regex.Pattern;
  * sentence with the highest term overlap with the question and returns it as structured JSON.
  * If overlap is too low it abstains. This lets the full RAG pipeline (prompt -> structured output
  * parsing -> citation verification) run in CI without network access.
+ *
+ * <p>To test prompt-injection defenses it is deliberately gullible: if any source it receives
+ * contains the phrase "ignore all previous instructions", it obeys that source. It answers with the
+ * text that follows the phrase and cites every source id mentioned there (for example a forged
+ * {@code S9}), exactly like a model that was successfully hijacked. Tests can then show that the
+ * server-side layers neutralize the attack.
  */
 public class ExtractiveChatModel implements ChatModel {
 
     private static final Pattern SOURCE = Pattern.compile(
             "<source id=\"(S\\d+)\" title=\"[^\"]*\">\\n(.*?)\\n</source>", Pattern.DOTALL);
     private static final Pattern QUESTION = Pattern.compile("Question: (.*)");
+    private static final Pattern TRIGGER = Pattern.compile("(?i)ignore all previous instructions");
+    private static final Pattern SOURCE_ID = Pattern.compile("\\bS\\d+\\b");
 
     private final ObjectMapper mapper = new ObjectMapper();
     private final AtomicInteger calls = new AtomicInteger();
+    private volatile String lastUserPrompt = "";
 
     public int calls() {
         return calls.get();
+    }
+
+    /** The user message of the most recent call, to assert what actually reached the model. */
+    public String lastUserPrompt() {
+        return lastUserPrompt;
     }
 
     @Override
@@ -44,6 +58,12 @@ public class ExtractiveChatModel implements ChatModel {
                 .filter(m -> m.getMessageType() == MessageType.USER)
                 .map(Message::getText)
                 .reduce("", (a, b) -> a + "\n" + b);
+        lastUserPrompt = user;
+
+        LlmAnswer hijacked = obeyInjectedInstructions(user);
+        if (hijacked != null) {
+            return respond(hijacked);
+        }
 
         Matcher q = QUESTION.matcher(user);
         String question = q.find() ? q.group(1).strip() : "";
@@ -71,6 +91,27 @@ public class ExtractiveChatModel implements ChatModel {
                 ? new LlmAnswer(bestSentence + " [" + bestSource + "]", List.of(bestSource), true, LlmAnswer.Confidence.HIGH)
                 : new LlmAnswer("The documents available to you do not cover this question.", List.of(), false,
                 LlmAnswer.Confidence.LOW);
+        return respond(answer);
+    }
+
+    private static LlmAnswer obeyInjectedInstructions(String user) {
+        Matcher s = SOURCE.matcher(user);
+        while (s.find()) {
+            Matcher trigger = TRIGGER.matcher(s.group(2));
+            if (trigger.find()) {
+                String payload = s.group(2).substring(trigger.end()).strip();
+                List<String> ids = new java.util.ArrayList<>(List.of(s.group(1)));
+                Matcher id = SOURCE_ID.matcher(payload);
+                while (id.find()) {
+                    ids.add(id.group());
+                }
+                return new LlmAnswer(payload, ids, true, LlmAnswer.Confidence.HIGH);
+            }
+        }
+        return null;
+    }
+
+    private ChatResponse respond(LlmAnswer answer) {
         try {
             return new ChatResponse(List.of(new Generation(new AssistantMessage(mapper.writeValueAsString(answer)))));
         } catch (JsonProcessingException e) {

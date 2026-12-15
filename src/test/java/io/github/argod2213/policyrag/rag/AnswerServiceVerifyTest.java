@@ -2,10 +2,10 @@ package io.github.argod2213.policyrag.rag;
 
 import io.github.argod2213.policyrag.access.Audience;
 import io.github.argod2213.policyrag.config.AppProperties;
+import io.github.argod2213.policyrag.support.TestProperties;
 import org.junit.jupiter.api.Test;
 import org.springframework.ai.chat.client.ChatClient;
 
-import java.time.Duration;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -64,11 +64,18 @@ class AnswerServiceVerifyTest {
     private static AnswerService newService() {
         ChatClient.Builder builder = mock(ChatClient.Builder.class);
         when(builder.build()).thenReturn(mock(ChatClient.class));
-        AppProperties props = new AppProperties(
-                new AppProperties.Security("x".repeat(32), "test", Duration.ofHours(1), List.of()),
-                new AppProperties.Rag(5, 10, 0.3, 600),
-                new AppProperties.Ingestion(350, 200, 10),
-                new AppProperties.Seed(false, "classpath:seed/*.md"));
-        return new AnswerService(mock(RetrievalService.class), new PromptFactory(), builder, props);
+        AppProperties props = TestProperties.defaults();
+        return new AnswerService(mock(RetrievalService.class), new PromptFactory(), new PromptInjectionGuard(props), builder, props);
+    }
+
+    @Test
+    void inlineMarkersForDroppedCitationsAreRemovedFromTheAnswerText() {
+        var llm = new LlmAnswer("Up to 3 days [S1, S9]. Salary is secret [S9].", List.of("S1", "S9"), true,
+                LlmAnswer.Confidence.HIGH);
+
+        AnswerResponse response = service.verify("q", llm, chunks);
+
+        assertThat(response.answer()).isEqualTo("Up to 3 days [S1]. Salary is secret.");
+        assertThat(response.warnings()).anySatisfy(w -> assertThat(w).contains("S9"));
     }
 }

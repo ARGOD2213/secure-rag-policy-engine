@@ -22,13 +22,17 @@ import java.util.List;
 public record AppProperties(@Valid @NotNull Security security,
                             @Valid @NotNull Rag rag,
                             @Valid @NotNull Ingestion ingestion,
-                            @Valid @NotNull Seed seed) {
+                            @Valid @NotNull Seed seed,
+                            @Valid @DefaultValue Guard guard,
+                            @Valid @DefaultValue RateLimit rateLimit,
+                            @Valid @DefaultValue AnswerCache cache) {
 
     public record Security(
             @NotBlank @Size(min = 32, message = "app.security.jwt-secret must be at least 32 characters (256 bits)")
             String jwtSecret,
             @NotBlank String issuer,
             @NotNull Duration tokenTtl,
+            @DefaultValue("8h") Duration refreshTokenTtl,
             @Valid List<DemoUser> users) {
 
         public List<DemoUser> users() {
@@ -46,12 +50,30 @@ public record AppProperties(@Valid @NotNull Security security,
     public record Rag(@Min(1) @DefaultValue("5") int topK,
                       @Min(1) @DefaultValue("10") int maxTopK,
                       @DecimalMin("0.0") @DecimalMax("1.0") @DefaultValue("0.3") double similarityThreshold,
-                      @Min(50) @DefaultValue("600") int maxSnippetChars) {
+                      @Min(50) @DefaultValue("600") int maxSnippetChars,
+                      @DefaultValue("true") boolean hybridSearch,
+                      @Min(1) @DefaultValue("60") int rrfK) {
     }
 
     public record Ingestion(@Min(50) @DefaultValue("350") int chunkSizeTokens,
                             @Min(1) @DefaultValue("200") int minChunkSizeChars,
                             @Min(1) @DefaultValue("10") int minChunkLengthToEmbed) {
+    }
+
+    /** Prompt-injection defenses, see {@code PromptInjectionGuard}. */
+    public record Guard(@DefaultValue("true") boolean blockSuspiciousQuestions,
+                        @DefaultValue("true") boolean redactSuspiciousSources) {
+    }
+
+    /** Per-user limit on {@code POST /api/ask}, the endpoint that costs model tokens. */
+    public record RateLimit(@DefaultValue("true") boolean enabled,
+                            @Min(1) @DefaultValue("30") int askRequestsPerMinute) {
+    }
+
+    /** In-process answer cache, keyed by question and the caller's visible audiences. */
+    public record AnswerCache(@DefaultValue("true") boolean enabled,
+                              @NotNull @DefaultValue("10m") Duration ttl,
+                              @Min(1) @DefaultValue("1000") int maxEntries) {
     }
 
     public record Seed(@DefaultValue("true") boolean enabled,

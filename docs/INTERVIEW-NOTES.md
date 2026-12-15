@@ -1,7 +1,18 @@
 # Interview notes: PolicyDocs RAG
 
 Short answers to the questions this project usually gets, each tied to the code that implements it.
-Class names are under `src/main/java/io/github/argod2213/policyrag`.
+Class names are under `src/main/java/io/github/argod2213/policyrag`. The [README](../README.md) walks through every
+endpoint (controller -> service -> repository) and the [RAG guide](RAG-GUIDE.md) explains each RAG concept with its class.
+
+---
+
+## The 30-second pitch
+
+A Spring Boot + Spring AI API that answers policy questions from uploaded documents. Restricted documents are
+filtered **inside the SQL query** by the caller's role, every citation is **verified on the server**, the model is
+**not called** when nothing relevant is visible, prompt injection is handled in layers, and per-user limits
+(requests per minute and model tokens per day) cap cost. An evaluation set with an "access violations must be 0"
+gate runs in CI against a real pgvector database.
 
 ---
 
@@ -162,6 +173,15 @@ A single instance does not need it, and an in-process cache adds no network hop 
 instances the same key goes into Redis (`SET key value EX 600`), and instead of the in-memory counter a corpus
 version number (incremented on ingest/delete) becomes part of the key, so old entries simply stop being read.
 
+**How do you limit model usage per user?**
+Two limits. `RateLimiter` caps requests per minute (below). `DailyTokenBudget` caps model tokens per user per UTC day
+(default 200,000). `AnswerService.answerAndChargeUser()` checks the budget before the model call and records the tokens
+after it: the provider's reported prompt + completion tokens, or about 4 characters per token when the provider
+reports none (`AnswerService.tokensUsed()`). Used up -> 429 with `Retry-After` until midnight. It is a soft cap (the call
+that crosses the limit is allowed, since its cost is only known afterwards). Cached answers, blocked questions and
+"not found" answers without a model call cost nothing, and a cached answer is still served when the budget is used up.
+Counters are `synchronized` per user so concurrent requests never lose a count (`DailyTokenBudgetTest`).
+
 **How does rate limiting work?**
 `RateLimiter` is a token bucket per username: 30 requests per minute by default, refilled continuously, so short
 bursts are fine but sustained load is capped. It runs before retrieval and the model call, so a rejected request
@@ -207,10 +227,26 @@ HTTP client timeouts (5 s connect, 60 s read) and at most 3 Spring AI retries wi
 `Retry-After`. Request threads are virtual threads (`spring.threads.virtual.enabled`), so threads blocked on the model
 are cheap.
 
+**What happens if a client retries a request?**
+`/api/ask` is a read: retrying is safe (the second call may even hit the cache). Upload: the same bytes give 409, so a
+retried upload never stores a duplicate. Delete: the second call answers 404, the end state is the same. Refresh: not
+idempotent on purpose; the second use of a refresh token is rejected (replay protection).
+
+**Which locking does the project use?**
+No optimistic version columns and no `SELECT ... FOR UPDATE`. Database level: the unique index on `content_sha256`
+serializes concurrent uploads of the same file. In memory: `ConcurrentHashMap.putIfAbsent` (refresh tokens, one atomic
+step), `computeIfAbsent` + `synchronized` per user (rate-limit buckets, token budget), `synchronized` cache methods with
+a generation counter (answer cache).
+
 **How would it scale?**
-The API is stateless apart from the per-instance cache, rate limiter and refresh-token store, so it scales
+The API is stateless apart from the per-instance cache, rate limiter, token budget and refresh-token store, so it scales
 horizontally behind the ALB (ECS service in `infra/aws`) once those move to Redis. PostgreSQL holds both the catalogue
 and the vectors: one database, one transaction, one backup, and the audience filter is plain SQL. pgvector with HNSW
 is comfortable into the millions of chunks; beyond that, read replicas for search or a dedicated vector database
 would be options. The model call dominates latency and cost, which is why the cache, the "no relevant context, no
-call" rule and the rate limiter exist.
+call" rule, the rate limiter and the daily token budget exist.
+
+**Is there re-ranking or MCP?**
+No. Ordering is Reciprocal Rank Fusion of vector and keyword ranks; a cross-encoder re-ranker would go after
+`HybridRanker.fuse()` in `RetrievalService.retrieve()`. There is no MCP code; the RAG guide describes where an MCP
+server exposing `search_policies` / `ask_policy` tools would fit.

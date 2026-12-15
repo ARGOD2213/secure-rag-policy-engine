@@ -2,297 +2,546 @@
 
 [![CI](https://github.com/argod2213/secure-rag-policy-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/argod2213/secure-rag-policy-engine/actions/workflows/ci.yml)
 
-A retrieval-augmented generation (RAG) API that answers questions about company policy documents.
-Answers come **only from cited sources**, and users can **only retrieve documents their role allows**.
+This README is written as a **knowledge-transfer (KT) document**: read it top to bottom and you should be
+able to open any class, explain what it does, and answer "what happens if...?" questions about it.
 
-**Stack:** Java 21 · Spring Boot 3.5 · Spring AI 1.1 · PostgreSQL + pgvector · Spring Security (JWT) · Flyway · Testcontainers · JaCoCo · Docker · GitHub Actions · AWS (ECS Fargate, RDS, ALB, Secrets Manager) · Terraform
+- RAG concepts from basic to advanced, each mapped to the code: **[docs/RAG-GUIDE.md](docs/RAG-GUIDE.md)**
+- Short interview Q&A: **[docs/INTERVIEW-NOTES.md](docs/INTERVIEW-NOTES.md)**
 
 ---
 
-## What it does
+## 1. What the project does
 
-| Capability | How it is implemented |
+PolicyDocs RAG is a REST API that answers employees' questions about company policy documents.
+An admin uploads policies (PDF, DOCX, HTML, Markdown, text), each marked with an **audience**
+(`PUBLIC`, `EMPLOYEE`, `HR`, `FINANCE`, `LEGAL`). A user asks a question; the API finds the relevant
+passages **that this user's role is allowed to read**, sends only those to an LLM, and returns an answer
+with **verified citations**. If nothing relevant is visible, it says "not found" without calling the model.
+
+| Area | Technology |
 |---|---|
-| **Document ingestion** | Upload PDF / DOCX / HTML / Markdown / text. Apache Tika extracts the text, which is normalized and split into ~350-token chunks with Spring AI's `TokenTextSplitter`, embedded, and stored in pgvector. A content SHA-256 hash (unique in the database) stops the same document from being ingested twice, even by two concurrent uploads. |
-| **Hybrid retrieval** | pgvector cosine similarity over an HNSW index (configurable `topK` and similarity threshold) **plus** PostgreSQL full-text search over the same chunks, merged with Reciprocal Rank Fusion. Embeddings catch paraphrases; full-text catches exact tokens like `L3`, `$50,000` or `MFA`. |
-| **Answers grounded in cited sources** | Retrieved chunks are labelled `S1..Sn` and sent to the model with strict grounding rules. The model must cite source ids, and the server **verifies** every citation against the retrieved set. Invented ids are dropped (and their `[Sx]` markers removed from the text), and an answer with no valid citation is downgraded to "not found". |
-| **JWT auth + role-based filtering** | Stateless HS256 access tokens (15 min) carry a `roles` claim; single-use refresh tokens (8 h) rotate on every refresh. Each role unlocks a document audience (`PUBLIC`, `EMPLOYEE`, `HR`, `FINANCE`, `LEGAL`). The audience filter is **pushed down into both SQL queries** (vector and full-text), so restricted chunks never leave the database or reach the LLM. Results are re-checked afterwards as defense in depth (fail closed). |
-| **Prompt-injection defense** | Questions that try to override the rules are refused before retrieval or any model call. Instruction-like sentences inside retrieved documents are redacted, markup is escaped so a document cannot forge a `<source>` tag, and answers that echo the system prompt are withheld. The architectural guarantees above mean even a fully hijacked model cannot cite a restricted document. |
-| **Structured outputs** | The model returns a typed `LlmAnswer` record (`answer`, `citedSourceIds`, `answerable`, `confidence`) through Spring AI's `BeanOutputConverter`/JSON schema. Output that does not match the schema fails closed. |
-| **Cost and abuse controls** | Per-user token-bucket rate limit on `/api/ask` (429 + `Retry-After`), an answer cache keyed by question **and** the caller's audiences (cleared on every ingest/delete), and no model call at all when nothing relevant is visible. |
-| **Evaluation set** | `eval/eval-set.json` holds 16 labelled cases, including access-control cases ("an employee asks about HR salary bands") and out-of-scope questions. The evaluator reports retrieval hit rate, citation accuracy, keyword coverage, abstention accuracy and **access violations (must be 0)**. It runs in CI on every push. |
+| Language / framework | Java 21, Spring Boot 3.5 (web, validation, security, actuator, JDBC) |
+| AI | Spring AI 1.1: `ChatClient`, `VectorStore` (pgvector), `TokenTextSplitter`, Tika reader; OpenAI or Ollama |
+| Database | PostgreSQL 16 + pgvector (HNSW index, cosine distance) + PostgreSQL full-text search; Flyway |
+| Security | Spring Security OAuth2 resource server, HS256 JWT access + refresh tokens, method security |
+| Testing | JUnit 5, Mockito, AssertJ, `@WebMvcTest`, Testcontainers (`pgvector/pgvector:pg16`), JaCoCo (85% gate) |
+| Delivery | Docker, Docker Compose, GitHub Actions CI, Terraform for AWS (ECS Fargate, RDS, ALB), Render blueprint |
 
-## Architecture
+---
+
+## 2. Architecture
 
 ```mermaid
 flowchart LR
-    U[Client] -- "POST /api/auth/token<br/>POST /api/auth/refresh" --> A[AuthController<br/>access + refresh JWT]
-    U -- "Bearer JWT<br/>POST /api/ask" --> Q[AskController<br/>rate limit per user]
-    Q --> AP[AccessPolicy<br/>roles → visible audiences]
-    Q --> C{AnswerCache<br/>question + audiences}
-    C -- miss --> G[AnswerService]
-    G --> PG[PromptInjectionGuard<br/>block / redact / escape]
-    G --> R[RetrievalService]
-    R -- "cosine search<br/>WHERE audience IN (...)" --> V[(PostgreSQL + pgvector)]
-    R -- "full-text search<br/>WHERE audience IN (...)" --> V
-    R -- "RRF fusion + re-check" --> G
-    G -- "grounding prompt +<br/>JSON schema" --> L[LLM<br/>OpenAI / Ollama]
-    L -- "LlmAnswer (structured)" --> G
-    G -- "verify citations,<br/>check output" --> Q
-    ADM[Admin] -- "POST /api/documents" --> I[DocumentIngestionService<br/>Tika → chunk → embed]
-    I --> V
-    I -. "CorpusChangedEvent<br/>(after commit)" .-> C
+    U[Client] -- "POST /api/auth/token<br/>/refresh, /logout" --> AUTH[AuthController<br/>TokenService<br/>RefreshTokenStore]
+    U -- "Bearer JWT<br/>POST /api/ask" --> ASK[AskController]
+    ASK --> RL[RateLimiter<br/>requests / minute]
+    ASK --> CU[CurrentUser + AccessPolicy<br/>roles -> audiences]
+    ASK --> AS[AnswerService]
+    AS --> CACHE{AnswerCache<br/>question + audiences}
+    CACHE -- miss --> BUD[DailyTokenBudget<br/>tokens / day]
+    AS --> GUARD[PromptInjectionGuard]
+    AS --> RS[RetrievalService]
+    RS -- "vector search<br/>audience IN (...)" --> DB[(PostgreSQL<br/>vector_store + policy_document)]
+    RS --> KS[KeywordSearch] -- "full-text search<br/>audience IN (...)" --> DB
+    RS --> HR[HybridRanker<br/>RRF merge]
+    AS -- "PromptFactory<br/>JSON schema" --> LLM[LLM<br/>OpenAI / Ollama]
+    ADM[Admin] -- "POST /api/documents" --> DC[DocumentController]
+    DC --> ING[DocumentIngestionService<br/>Tika -> chunk -> embed]
+    ING --> DB
+    ING -. "CorpusChangedEvent<br/>after commit" .-> CACHE
 ```
 
-Request flow for `POST /api/ask`:
-1. Spring Security validates the JWT (signature, expiry, issuer, `token_use=access`), and the `roles` claim becomes authorities. Missing or bad token: **401**.
-2. The per-user rate limiter takes a token. Out of tokens: **429** with `Retry-After`, before any retrieval or model cost.
-3. `AccessPolicy` turns the roles into visible audiences: everyone gets `PUBLIC`, each role unlocks its own audience, and `ADMIN` sees everything. The audiences come only from the token, never from the request body.
-4. The answer cache is checked with the key `normalized question | sorted audiences | topK`.
-5. `PromptInjectionGuard` scans the question. An override attempt is answered with a refusal; no retrieval, no model call.
-6. `RetrievalService` runs the vector search and the full-text search, both with `audience IN [...]` in SQL, fuses them with RRF and re-checks every chunk's audience.
-7. If nothing relevant is visible, the API **abstains without calling the model**. This saves cost and gives the model nothing restricted to leak.
-8. Each chunk is sanitized (instruction-like sentences redacted, markup escaped), then `ChatClient` is called with the numbered sources and returns a structured `LlmAnswer`.
-9. Citations are verified against the retrieved set and enriched with title, chunk index, score and snippet. Security notes go into `warnings`.
+**Components, one paragraph each**
 
-Deeper answers to the usual interview questions (chunking, thresholds, hybrid search, injection, JWT refresh,
-caching, rate limiting, evaluation, scaling) are in [docs/INTERVIEW-NOTES.md](docs/INTERVIEW-NOTES.md).
+- **`security/`** – Login (`AuthController`) checks the username/password and `TokenService` issues a 15-minute
+  access token (with roles) and an 8-hour single-use refresh token. `SecurityConfig` makes every other endpoint
+  require a valid access token. `ProblemDetailsSecurityHandler` writes the 401/403 bodies.
+- **`access/`** – `AccessPolicy` is the single place that decides "which audiences can this caller see". It turns
+  roles into audiences, builds the SQL filter, and re-checks retrieved chunks.
+- **`rag/AskController` + `web/RateLimiter`** – The ask endpoint. It first takes a token from the user's
+  rate-limit bucket (429 when empty), then calls `AnswerService`.
+- **`rag/AnswerService`** – The pipeline: cache lookup, daily token budget, injection check on the question,
+  retrieval, "not found" without the model when nothing is visible, sanitizing chunks, model call with structured
+  output, leak check, citation verification.
+- **`rag/RetrievalService`, `KeywordSearch`, `HybridRanker`** – Hybrid retrieval: vector search (meaning) +
+  full-text search (exact words), both filtered by audience **inside SQL**, merged with Reciprocal Rank Fusion.
+- **`rag/PromptInjectionGuard`, `PromptFactory`** – Defends against instructions hidden in questions or documents,
+  and builds the grounding prompt with numbered sources `S1..Sn`.
+- **`rag/AnswerCache`, `web/DailyTokenBudget`** – Cost controls: cache answers per question + audience set; cap
+  model tokens per user per day.
+- **`document/`** – Ingestion (`DocumentIngestionService`): extract text with Tika, normalize, chunk, embed and
+  store; duplicate protection through a unique SHA-256 hash; delete. `SeedDataLoader` loads 9 sample policies on
+  first start.
+- **`eval/`** – `EvalService` runs 16 labelled questions through the real pipeline and reports retrieval hit
+  rate, citation accuracy, keyword coverage, abstention accuracy and access violations.
+- **PostgreSQL** – One database holds both the document catalogue (`policy_document`) and the chunks with their
+  embeddings (`vector_store`), so ingestion is one transaction and the access filter is plain SQL.
 
-## Quick start
+---
 
-There are three ways to run it:
+## 3. Project structure
 
-| Where | Cost | Guide |
+```
+src/main/java/io/github/argod2213/policyrag
+├── PolicyRagApplication.java          Spring Boot main class
+├── access/
+│   ├── Audience.java                  enum PUBLIC, EMPLOYEE, HR, FINANCE, LEGAL (+ safe parse)
+│   └── AccessPolicy.java              roles -> visible audiences; SQL filter; post-retrieval re-check
+├── config/
+│   └── AppProperties.java             all app.* settings as typed, validated records
+├── document/
+│   ├── DocumentController.java        GET/POST/DELETE /api/documents
+│   ├── DocumentIngestionService.java  extract -> normalize -> chunk -> insert catalogue row -> embed + store
+│   ├── PolicyDocumentRepository.java  plain SQL (JdbcClient) on table policy_document
+│   ├── PolicyDocument.java            catalogue row record
+│   ├── CorpusChangedEvent.java        "documents changed" event, clears the answer cache
+│   ├── SeedDataLoader.java            loads src/main/resources/seed/*.md on first start
+│   └── DuplicateDocumentException / DocumentNotFoundException   -> 409 / 404
+├── eval/
+│   ├── EvalController.java            POST /api/eval/run (ADMIN)
+│   ├── EvalService.java               runs eval-set.json, computes the metrics
+│   └── EvalCase.java, EvalReport.java one labelled case; the report
+├── rag/
+│   ├── AskController.java             POST /api/ask
+│   ├── AnswerService.java             the answer pipeline (7 steps) + citation verification
+│   ├── RetrievalService.java          hybrid retrieval with the audience filter
+│   ├── KeywordSearch.java             PostgreSQL full-text search + GIN index creation
+│   ├── HybridRanker.java              Reciprocal Rank Fusion merge
+│   ├── PromptInjectionGuard.java      detection rules, redaction, escaping, leak check
+│   ├── PromptFactory.java             system prompt + user prompt with <source id="S1"> blocks
+│   ├── AnswerCache.java               in-memory cache keyed by question + audiences + topK
+│   ├── LlmAnswer.java                 structured output the model must return (JSON schema)
+│   ├── AnswerResponse.java            API response with citations and warnings
+│   ├── RetrievedChunk.java            one retrieved chunk labelled S1, S2, ...
+│   └── ModelUnavailableException.java model down -> 503
+├── security/
+│   ├── SecurityConfig.java            filter chain, JWT encoder/decoders, demo users
+│   ├── AuthController.java            POST /api/auth/token, /refresh, /logout
+│   ├── TokenService.java              issue / rotate / revoke tokens
+│   ├── RefreshTokenStore.java         remembers used refresh-token ids (single use)
+│   ├── CurrentUser.java               JWT authorities -> visible audiences
+│   └── ProblemDetailsSecurityHandler.java   401 / 403 as RFC 9457 problem details
+└── web/
+    ├── ApiExceptionHandler.java       exceptions -> problem details (400/404/409/429/503)
+    ├── RateLimiter.java               per-user token bucket (requests per minute)
+    ├── DailyTokenBudget.java          per-user model tokens per UTC day
+    └── RateLimitExceededException / TokenBudgetExceededException   -> 429
+src/main/resources
+├── application.yml                    all configuration with env-var overrides
+├── db/migration/V1__policy_document.sql   Flyway: pgvector extension + policy_document table
+├── seed/                              9 sample policies of a fictional company (front matter: title, audience)
+└── eval/eval-set.json                 16 labelled evaluation questions
+src/test/java/...                      unit, @WebMvcTest slice and Testcontainers integration tests (section 7)
+infra/aws/                             Terraform (VPC, ALB, ECS Fargate, RDS pgvector, Secrets Manager, ECR, OIDC)
+```
+
+---
+
+## 4. Database
+
+Two tables. Flyway creates `policy_document`; Spring AI's `PgVectorStore` creates `vector_store`
+(`spring.ai.vectorstore.pgvector.initialize-schema: true`).
+
+### `policy_document` – one row per uploaded document (the catalogue)
+
+| Column | Type | Why it exists |
 |---|---|---|
-| Your computer (Docker) | free with Ollama, cents with OpenAI | below |
-| GitHub Codespaces (browser, nothing to install) | free monthly hours | below |
-| Public URL: Render + Neon | free tiers + OpenAI usage | [docs/deploy-render-neon.md](docs/deploy-render-neon.md) |
+| `id` | `UUID` primary key | Document id; every chunk stores it in its metadata as `document_id` |
+| `title` | `VARCHAR(255)` | Shown in citations and in the document list |
+| `audience` | `VARCHAR(32)` + `CHECK (audience IN (...))` | Who may read it. The CHECK stops a bad value from ever being stored |
+| `source_name`, `content_type` | text | Original file name and MIME type |
+| `content_sha256` | `CHAR(64)` + **`UNIQUE` (`policy_document_sha_unique`)** | **Duplicate protection.** Same bytes = same hash; the unique constraint makes the database reject a second copy, even when two uploads run at the same moment |
+| `chunk_count` | `INTEGER` | How many chunks were stored |
+| `created_by`, `created_at` | text, `TIMESTAMPTZ` | Audit: who uploaded it and when |
 
-### Option A: Docker Compose with OpenAI
-```bash
-cp .env.example .env            # put your OPENAI_API_KEY in .env
-docker compose up --build
-```
+Indexes: primary key on `id`; unique index from `policy_document_sha_unique` (also used by `findBySha256`);
+`policy_document_audience_idx` on `audience` for `GET /api/documents` (`WHERE audience IN (...)`).
 
-### Option B: fully local with Ollama (free, no API key)
-```bash
-cp .env.example .env
-# in .env set: AI_PROVIDER=ollama, EMBEDDING_DIMENSIONS=768, OLLAMA_CHAT_MODEL=llama3.2:3b
-docker compose --profile ollama up --build
-```
-The app waits for Ollama to be healthy, then pulls the chat and embedding models on first start.
-That takes a few minutes. `llama3.2:3b` fits a laptop with about 8 GB of RAM; the default `llama3.1:8b` needs more.
+### `vector_store` – one row per chunk (created by Spring AI)
 
-### Option C: GitHub Codespaces
-On GitHub click **Code → Codespaces → Create codespace**. The dev container includes Java 21, Maven
-and Docker. In the terminal run Option A or B, then open the forwarded port 8080.
-
-### Option D: run from source
-```bash
-docker compose up -d db
-export OPENAI_API_KEY=sk-...
-mvn spring-boot:run
-```
-
-On first start, nine sample policies for the fictional company *Northwind Labs* are ingested
-(see `src/main/resources/seed`). Swagger UI is served at <http://localhost:8080/swagger-ui.html>.
-
-## Try it
-
-Demo users (password `password` locally, or `DEMO_PASSWORD`; `admin` uses `ADMIN_PASSWORD` if set):
-
-| User | Roles | Can see |
+| Column | Type | Why it exists |
 |---|---|---|
-| `alice` | EMPLOYEE | PUBLIC, EMPLOYEE |
-| `hana` | EMPLOYEE, HR | + HR |
-| `felix` | EMPLOYEE, FINANCE | + FINANCE |
-| `admin` | ADMIN | everything; can ingest, delete and run evals |
+| `id` | `UUID` primary key | Chunk id |
+| `content` | `text` | The chunk text sent to the model |
+| `metadata` | `json` | `document_id`, `title`, `audience`, `chunk_index`, `source`. **`audience` is what the access filter reads** |
+| `embedding` | `vector(N)` | The embedding; `N` = `EMBEDDING_DIMENSIONS` (1536 for OpenAI `text-embedding-3-small`, 768 for `nomic-embed-text`) |
 
-```bash
-TOKENS=$(curl -s -X POST localhost:8080/api/auth/token -H 'Content-Type: application/json' \
-  -d '{"username":"alice","password":"password"}')
-TOKEN=$(echo "$TOKENS" | jq -r .accessToken)        # 15 minutes
-REFRESH=$(echo "$TOKENS" | jq -r .refreshToken)     # 8 hours, single use
+Indexes:
+- **HNSW on `embedding` with `vector_cosine_ops`** (created by Spring AI) – fast approximate nearest-neighbour search.
+- **GIN on `to_tsvector('english', content)`** named `vector_store_content_fts_idx` – created at startup by
+  `KeywordSearch.ensureIndex()` (it cannot be a Flyway migration because Spring AI creates the table after Flyway runs).
 
-curl -s -X POST localhost:8080/api/ask -H "Authorization: Bearer $TOKEN" \
-  -H 'Content-Type: application/json' \
-  -d '{"question":"How many days per week can I work remotely?"}' | jq
+There is no foreign key between the two tables (the link is `metadata->>'document_id'`); consistency is kept by
+writing and deleting both inside one transaction (see the document endpoints below).
+
+---
+
+## 5. API walkthrough
+
+All error bodies are RFC 9457 problem details (`application/problem+json`). Demo users (password `password`):
+`alice` (EMPLOYEE), `hana` (EMPLOYEE, HR), `felix` (EMPLOYEE, FINANCE), `admin` (ADMIN).
+
+| Method | Path | Who can call |
+|---|---|---|
+| POST | `/api/auth/token` | anyone (credentials) |
+| POST | `/api/auth/refresh` | anyone with a refresh token |
+| POST | `/api/auth/logout` | anyone with a refresh token |
+| POST | `/api/ask` | any authenticated user |
+| GET | `/api/documents` | any authenticated user |
+| POST | `/api/documents` (multipart) | ADMIN |
+| POST | `/api/documents/text` | ADMIN |
+| DELETE | `/api/documents/{id}` | ADMIN |
+| POST | `/api/eval/run` | ADMIN |
+| GET | `/actuator/health`, `/actuator/info` | anyone; `/actuator/metrics` needs any valid token |
+
+### 5.1 `POST /api/auth/token` – log in
+
+Request / response:
+```json
+{ "username": "alice", "password": "password" }
+```
+```json
+{ "accessToken": "eyJ...", "tokenType": "Bearer", "expiresIn": 900,
+  "refreshToken": "eyJ...", "refreshExpiresIn": 28800, "roles": ["EMPLOYEE"] }
 ```
 
+**Flow:** `AuthController.token()` -> `UserDetailsService.loadUserByUsername()` (in-memory users from
+`SecurityConfig.userDetailsService()`) -> `PasswordEncoder.matches()` -> `TokenService.issue()`
+1. Load the user. Unknown user: still run one BCrypt check against a dummy hash, then 401.
+2. Compare the password with the BCrypt hash. Wrong: 401 with the same message as an unknown user.
+3. `TokenService.issue()` builds two HS256 JWTs: access (`token_use=access`, `roles`, 15 min) and refresh
+   (`token_use=refresh`, no roles, 8 h). Both have a random `jti` (token id).
+
+**Interview angles**
+- *Security:* same 401 body and similar timing for "no such user" and "wrong password", so usernames cannot be
+  discovered. Passwords from config are hashed at startup; only BCrypt hashes are kept.
+- *Validation:* `@NotBlank` on both fields; missing field -> 400.
+- *Duplicates / concurrency:* login has no state; logging in twice just gives two independent token pairs.
+- *Failure:* no database or model involved; nothing external can fail.
+- *Not implemented:* no login lockout / brute-force throttling on this endpoint (the rate limiter covers `/api/ask` only).
+
+### 5.2 `POST /api/auth/refresh` – rotate tokens
+
+Request: `{ "refreshToken": "eyJ..." }` -> response: a **new** pair, same shape as login.
+
+**Flow:** `AuthController.refresh()` -> `TokenService.refresh()` -> `RefreshTokenStore.consume()` ->
+`UserDetailsService.loadUserByUsername()` -> `TokenService.issue()`
+1. Decode with the refresh decoder: signature, expiry, issuer and `token_use=refresh` (an access token is rejected).
+2. `RefreshTokenStore.consume(jti)` marks the token id as used. If it was already used: 401.
+3. Reload the user: deleted, disabled or locked -> 401; changed roles are picked up now.
+4. Issue a new pair.
+
+**Interview angles**
+- *Duplicate requests / idempotency:* deliberately **not** idempotent. A refresh token works once; a replay gets 401.
+  This limits a stolen refresh token to one use. Trade-off: a client that retries after a network error is logged out
+  (no grace window is implemented).
+- *Concurrency:* two refreshes with the same token at the same moment: `consume()` uses
+  `ConcurrentHashMap.putIfAbsent`, one atomic step, so exactly one wins (proved by
+  `RefreshTokenStoreTest.concurrentReplayHasExactlyOneWinner`).
+- *Failure:* the used-token store is in memory: a restart forgets used ids (a used token could be replayed once
+  more until it expires), and with several instances each has its own store. Production fix: Redis
+  `SET jti 1 NX EX <ttl>`.
+- *Security:* 401 for anything wrong with the token; roles are never trusted from the refresh token.
+
+### 5.3 `POST /api/auth/logout` – revoke a refresh token
+
+Request: `{ "refreshToken": "eyJ..." }` -> `204 No Content`.
+
+**Flow:** `AuthController.logout()` -> `TokenService.revoke()` -> `RefreshTokenStore.consume()`
+
+**Interview angles**
+- *Idempotency:* logging out twice with the same (still valid) token returns 204 both times.
+- *Limit:* access tokens are stateless and stay valid until they expire (max 15 min). Instant revocation would need
+  a deny-list checked on every request (not implemented).
+
+### 5.4 `POST /api/ask` – ask a question (the main endpoint)
+
+Request (`topK` optional, 1..20, capped by `app.rag.max-top-k` = 10):
+```json
+{ "question": "How many days per week can I work remotely?", "topK": 5 }
+```
+Response:
 ```json
 {
   "question": "How many days per week can I work remotely?",
   "answer": "Full-time employees who have completed probation may work remotely up to 3 days per week [S1].",
   "grounded": true,
   "confidence": "HIGH",
-  "citations": [
-    {
-      "sourceId": "S1",
-      "documentId": "6f0c...",
-      "title": "Remote Work Policy",
-      "chunkIndex": 0,
-      "score": 0.71,
-      "snippet": "# Remote Work Policy ## Eligibility and schedule All full-time employees ..."
-    }
-  ],
+  "citations": [ { "sourceId": "S1", "documentId": "6f0c...", "title": "Remote Work Policy",
+                   "chunkIndex": 0, "score": 0.71, "snippet": "# Remote Work Policy ..." } ],
   "retrievedChunks": 5,
   "warnings": []
 }
 ```
-*(Example shape. The exact wording depends on the model.)*
+(Example shape; wording depends on the model.)
 
-Now ask `"What is the salary band for an L3 Senior Engineer?"` as `alice`: you get
-`grounded: false` and no HR content. Ask as `hana` and you get the cited answer.
+**Flow:** `AskController.ask()` -> `RateLimiter.acquire()` -> `CurrentUser.visibleAudiences()` ->
+`AccessPolicy.visibleAudiences()` -> `AnswerService.answer()` -> `AnswerCache.get()` -> (cache miss)
+`AnswerService.answerAndChargeUser()` -> `DailyTokenBudget.checkHasBudget()` -> `AnswerService.answerWithContext()`:
+1. **JWT check** (Spring Security filter): no/invalid/expired token -> 401.
+2. **Rate limit:** `RateLimiter.acquire(user)` takes one token from the user's bucket (30/min). Empty -> 429 + `Retry-After`.
+3. **Audiences:** roles from the token -> `{PUBLIC, EMPLOYEE}` for alice. Never from the request body.
+4. **Cache:** key `normalized question | sorted audiences | topK`. Hit -> return immediately (no tokens used).
+5. **Daily token budget:** `DailyTokenBudget.checkHasBudget(user)`; used up -> 429 + `Retry-After` (until midnight UTC).
+6. **Question guard:** `PromptInjectionGuard.scan()`; an override attempt ("ignore all previous instructions") gets
+   a refusal answer with a warning. No retrieval, no model call.
+7. **Retrieval:** `RetrievalService.retrieve()` runs the pgvector search (`VectorStore.similaritySearch`, filter from
+   `AccessPolicy.filterFor()`) and `KeywordSearch.search()` (SQL with `audience IN (...)`), merges with
+   `HybridRanker.fuse()`, re-checks each chunk with `AccessPolicy.canSee()`, labels them `S1..Sn`.
+8. **Abstain:** no chunks -> "I couldn't find this in the policy documents you have access to." **without a model call.**
+9. **Sanitize sources:** `PromptInjectionGuard.sanitize()` redacts instruction-like sentences and escapes `<` `>`.
+10. **Model call:** `AnswerService.callModel()` sends `PromptFactory.systemPrompt()` + `PromptFactory.userPrompt()`
+    through `ChatClient...responseEntity(LlmAnswer.class)` (structured JSON output).
+11. **Leak check:** `PromptInjectionGuard.leaksSystemPrompt()`; an answer repeating the rules is withheld.
+12. **Citation check:** `AnswerService.verify()` keeps only cited ids that were retrieved, removes other `[Sx]`
+    markers (`stripUnverifiedMarkers()`), downgrades "answerable but no valid citation" to "not found".
+13. **Charge tokens:** `DailyTokenBudget.record(user, tokens)`; the answer is cached if it has no warnings.
 
-When the access token expires, exchange the refresh token for a new pair (the old refresh token stops working):
-```bash
-curl -s -X POST localhost:8080/api/auth/refresh -H 'Content-Type: application/json' \
-  -d "{\"refreshToken\":\"$REFRESH\"}" | jq
+**Interview angles**
+- *Duplicate requests:* the same question from users with the same audiences is served from `AnswerCache`. Two
+  identical requests arriving at the same moment may both compute the answer (the slow part runs outside the lock);
+  that wastes one model call but never returns a wrong answer. Asking is a read, so retrying is always safe.
+- *Concurrency:* `AnswerCache` methods are `synchronized`; a generation counter stops a request that started
+  before an ingest/delete from caching its stale answer afterwards. `RateLimiter` buckets and `DailyTokenBudget`
+  counters are per user, `synchronized` per user, and created with atomic `computeIfAbsent`, so two requests can
+  never both take the last token or lose a token count.
+- *Transactions:* none; ask only reads (single SELECTs in autocommit mode).
+- *Validation:* `question` `@NotBlank @Size(max = 2000)`, `topK` `@Min(1) @Max(20)` -> 400 problem detail.
+- *Failure handling:* model down / timeout / quota -> Spring AI retries (3 attempts, up to 4 s backoff), then
+  `ModelUnavailableException` -> **503 + `Retry-After: 10`**, nothing cached. Model returns non-JSON -> fail closed as
+  "not found" with a warning. Database down -> the SQL call throws -> 500 (no special handling).
+- *Caching:* see step 4; cleared after every ingest/delete commit (section 6).
+- *Security:* 401 without a valid token; restricted chunks never leave the database; even a hijacked model cannot
+  cite a document that was not retrieved for this caller.
+
+### 5.5 `GET /api/documents` – list documents I can see
+
+Response: array of `PolicyDocument` (`id`, `title`, `audience`, `sourceName`, `contentType`, `contentSha256`,
+`chunkCount`, `createdBy`, `createdAt`).
+
+**Flow:** `DocumentController.list()` -> `CurrentUser.visibleAudiences()` -> `PolicyDocumentRepository.findByAudienceIn()`
+-> `SELECT * FROM policy_document WHERE audience IN (:audiences) ORDER BY title`
+
+**Interview angles**
+- *Security:* the same audience rule as retrieval, applied in SQL; alice never sees HR titles
+  (`ApiSecurityWebMvcTest.documentListingIsScopedToTheCallersAudiences`, `PolicyRagIT.documentListIsFilteredByRole`).
+- *Performance:* uses `policy_document_audience_idx`. *Not implemented:* pagination.
+
+### 5.6 `POST /api/documents` (multipart) and `POST /api/documents/text` – ingest a document (ADMIN)
+
+Multipart form fields: `file`, `title`, `audience`. JSON variant:
+```json
+{ "title": "Desk Booking Policy", "audience": "EMPLOYEE", "content": "# Desk booking\nHot desks are released at 10:00 ..." }
 ```
+Response: `201 Created` with the `PolicyDocument`. Duplicate: `409` with `existingDocumentId` when known.
 
-### API
+**Flow:** `DocumentController.upload()` / `ingestText()` -> `DocumentIngestionService.ingest()` (one `@Transactional`):
+1. `sha256(content)` and `PolicyDocumentRepository.findBySha256()`: already stored -> 409 with its id.
+2. `extractText()`: Markdown/text read as UTF-8; anything else (PDF, DOCX, HTML) through Apache Tika
+   (`TikaDocumentReader`). `normalize()` cleans line endings, tabs and extra blank lines. Empty text -> 400.
+3. `chunk()`: `TokenTextSplitter` cuts ~350-token chunks and stamps each with `document_id`, `title`, `audience`,
+   `chunk_index`, `source`.
+4. `PolicyDocumentRepository.insert()` writes the catalogue row **before** the embedding call.
+5. `VectorStore.add(chunks)` calls the embedding model and inserts rows into `vector_store` (same transaction).
+6. Publishes `CorpusChangedEvent`; `AnswerCache.onCorpusChanged()` clears the cache **after commit**.
 
-| Method | Path | Role | Description |
-|---|---|---|---|
-| POST | `/api/auth/token` | public | Exchange username/password for an access token and a refresh token |
-| POST | `/api/auth/refresh` | public (refresh token) | Rotate: new token pair, old refresh token invalidated |
-| POST | `/api/auth/logout` | public (refresh token) | Revoke a refresh token |
-| POST | `/api/ask` | any | Ask a question → grounded, cited, structured answer (rate limited) |
-| GET | `/api/documents` | any | List documents visible to the caller |
-| POST | `/api/documents` (multipart) | ADMIN | Upload a file with `title` and `audience` |
-| POST | `/api/documents/text` | ADMIN | Ingest raw text/Markdown as JSON |
-| DELETE | `/api/documents/{id}` | ADMIN | Delete a document and all of its chunks |
-| POST | `/api/eval/run` | ADMIN | Run the evaluation set against the live models |
-| GET | `/actuator/health` | public | Liveness/readiness |
+**Interview angles**
+- *Duplicates / idempotency:* uploading the same bytes again returns 409 instead of storing a second copy. The
+  unique constraint `policy_document_sha_unique` is the real guarantee; the `findBySha256` check is only a fast path.
+- *Concurrency (race condition):* two admins upload the same file at the same moment. Both pass step 1. The first
+  `insert` takes the unique-index entry; the second `insert` **waits** on that index until the first transaction ends,
+  then fails with `DuplicateKeyException` -> 409. Only one set of chunks is embedded and stored
+  (`PolicyRagIT.concurrentUploadsOfTheSameFileStoreItOnce`). This is database-level locking through the unique
+  index; no Java lock and no optimistic version column are needed.
+- *Transactions:* row + chunks commit together. If embedding fails halfway, everything rolls back: the catalogue
+  never lists a document without vectors. Trade-off: a DB connection is held during the embedding call.
+- *Validation:* `title` not blank (max 255), `audience` must be a valid enum value, `content` not blank
+  (max 500,000 chars), file not empty, max upload 20 MB -> 400.
+- *Failure:* embedding provider down -> exception, transaction rolls back, nothing stored (500 to the caller).
+- *Security:* `@PreAuthorize("hasRole('ADMIN')")`; an employee gets 403, no token gets 401.
+- *Not implemented:* same title with different content is allowed (title is not unique); no versioning of documents;
+  ingestion is synchronous (no background job).
 
-## Evaluation
+### 5.7 `DELETE /api/documents/{id}` – delete a document (ADMIN)
 
-Run `POST /api/eval/run` as `admin` to score the live system. The report contains:
+Response: `204 No Content`; unknown id -> `404`.
 
-| Metric | Meaning |
+**Flow:** `DocumentController.delete()` -> `DocumentIngestionService.delete()` (`@Transactional`) ->
+`PolicyDocumentRepository.findById()` -> `VectorStore.delete(document_id == id)` -> `PolicyDocumentRepository.deleteById()`
+-> `CorpusChangedEvent` -> cache cleared after commit.
+
+**Interview angles**
+- *Transactions:* chunks and catalogue row are deleted together or not at all.
+- *Idempotency:* the end state is idempotent (deleting twice leaves the same state); the second call answers 404.
+- *Concurrency:* two concurrent deletes of the same id are not locked against each other; both may answer 204, and
+  the result is still consistent (everything deleted once).
+- *Caching:* cleared after commit, so no cached answer can cite the deleted document afterwards.
+
+### 5.8 `POST /api/eval/run` – evaluate the RAG pipeline (ADMIN)
+
+Response: `EvalReport` with `cases`, `retrievalHitRate`, `citationAccuracy`, `keywordCoverage`,
+`abstentionAccuracy`, `accessViolations`, `passed` and per-case `results`.
+
+**Flow:** `EvalController.run()` -> `EvalService.run()` -> `EvalService.loadCases()` (`eval/eval-set.json`) ->
+for each case `AccessPolicy.visibleAudiences(case.roles)` -> `AnswerService.answerWithContext()` (uncached) -> metrics.
+
+**Interview angles**
+- Uses the **uncached** pipeline so it measures the live system. Each run makes real model calls (16 at most); they
+  are not charged to the admin's daily token budget.
+- `passed` requires `accessViolations == 0`, `retrievalHitRate >= 0.8`, `abstentionAccuracy >= 0.8` (configurable).
+- Metric definitions: see [docs/RAG-GUIDE.md](docs/RAG-GUIDE.md#18-evaluation).
+
+### 5.9 Actuator and API docs
+
+`/actuator/health` (with liveness/readiness probes) and `/actuator/info` are public; `/actuator/metrics` requires a
+valid token. Swagger UI: `/swagger-ui.html`, OpenAPI JSON: `/v3/api-docs` (public).
+
+---
+
+## 6. Cross-cutting concerns
+
+### Security flow
+1. `SecurityConfig.apiSecurity()`: stateless, CSRF off (no cookies), every endpoint authenticated except login,
+   refresh, logout, health/info and API docs.
+2. The resource server decodes the Bearer token with `SecurityConfig.jwtDecoder()`: HS256 signature, `exp`/`nbf`
+   (60 s skew), issuer, and `token_use=access`. The `roles` claim becomes `ROLE_*` authorities.
+3. Endpoint rules: `@PreAuthorize("hasRole('ADMIN')")` on ingest, delete and eval.
+4. Data rules: `AccessPolicy` (audiences) in every SQL query that reads documents or chunks.
+5. **401 vs 403** (`ProblemDetailsSecurityHandler`): 401 = "we don't know who you are" (no token, bad signature,
+   expired, wrong issuer, refresh token used as access token); 403 = "we know you, but your role is not allowed".
+
+### Error handling (`ApiExceptionHandler`)
+| Exception | Status |
 |---|---|
-| `retrievalHitRate` | Share of answerable cases where the expected document was retrieved |
-| `citationAccuracy` | Share of answerable cases where the expected document was cited |
-| `keywordCoverage` | Average share of expected facts (e.g. `"$500"`, `"16 weeks"`) present in the answer |
-| `abstentionAccuracy` | Answered when it should, said "not found" when it should (including access-denied cases) |
-| `accessViolations` | Retrieved chunks outside the caller's audiences. **Must be 0.** |
-| `results[]` | Per-case detail: roles, hits, grounded flag and the answer text |
+| Bean validation (`@Valid`, `@NotBlank`, ...) / `IllegalArgumentException` | 400 |
+| Authentication problem / role problem | 401 / 403 (`ProblemDetailsSecurityHandler`) |
+| `DocumentNotFoundException` | 404 |
+| `DuplicateDocumentException` | 409 (+ `existingDocumentId`) |
+| `RateLimitExceededException`, `TokenBudgetExceededException` | 429 + `Retry-After` |
+| `ModelUnavailableException` | 503 + `Retry-After: 10` |
 
-Real numbers depend on the model and embedding provider you configure, so run it against your own setup.
-In CI the same evaluator runs against the offline stand-in models on every push; the integration test asserts
-16 cases, zero access violations for every case, and hit rate and abstention accuracy of at least 0.9. The report is
-uploaded as the `test-reports` artifact (`target/eval-report.json`). With the stand-in models it currently reads:
-retrieval hit rate 1.0, citation accuracy 0.917, abstention accuracy 0.938, access violations 0.
+### Caching (`AnswerCache`)
+In-memory, per instance. Key = `normalized question | sorted audiences | topK`, TTL 10 min, max 1000 entries (least
+recently used evicted). Invalidation: `CorpusChangedEvent` -> `@TransactionalEventListener` clears everything after
+the ingest/delete commits; a generation counter drops answers computed before the change. Answers with warnings are
+never cached.
 
-The pass criteria are configurable: `accessViolations == 0`, `retrievalHitRate >= 0.8` and `abstentionAccuracy >= 0.8`.
+### Usage limits per user
+| Limit | Class | Default | What happens |
+|---|---|---|---|
+| Requests per minute on `/api/ask` | `RateLimiter` (token bucket) | 30 | 429 + `Retry-After` seconds |
+| Model tokens per UTC day | `DailyTokenBudget` | 200,000 | 429 + `Retry-After` until midnight UTC |
 
-## Testing
+Token counts come from the provider's reported usage (prompt + completion); if the provider reports none, an
+estimate of 4 characters per token is used. Both limits are in memory and per instance (see section 8).
 
-```bash
-mvn verify          # unit + slice tests, Testcontainers integration tests, eval set, coverage gate
-```
+### Logging and audit
+SLF4J logs: blocked questions and redacted sources (WARN), dropped citations (INFO), access-filter bypass (ERROR),
+model failures (ERROR), each ingestion (INFO). `policy_document.created_by/created_at` record who uploaded what.
+Spring AI's Micrometer observation auto-configuration is on the classpath, so chat, embedding and vector-store calls
+are observed and visible through `/actuator/metrics` (not separately tested here). There is no separate audit table.
 
-Docker must be running for the integration tests. No API keys are needed.
-
-| Layer | Tests | What they prove |
-|---|---|---|
-| Unit | `AccessPolicyTest`, `AnswerServiceVerifyTest`, `PromptInjectionGuardTest`, `AnswerServiceInjectionTest`, `AnswerServiceFailureTest`, `AnswerCacheTest`, `HybridRankerTest`, `RateLimiterTest`, `RefreshTokenStoreTest`, ... | role → audience rules, citation verification and marker stripping, injection detection with no false positives on the seed corpus, what each defense layer adds against a gullible model, model outage (503) vs bad output (fail closed), cache isolation by audience, TTL and stale-write race, RRF ordering, token bucket refill, single-use refresh under concurrency |
-| Web slice (`@WebMvcTest`) | `ApiSecurityWebMvcTest`, `AskRateLimitWebMvcTest` | real security filter chain: 401 for missing, malformed, expired, foreign-key, foreign-issuer and refresh-as-access tokens; 403 for valid tokens without the role; audiences taken from the token not the body; refresh rotation, replay and logout; 429 with `Retry-After` |
-| Integration (`PolicyRagIT`) | real PostgreSQL + pgvector via **Testcontainers**, real JWT flow, real `PgVectorStore`, real `ChatClient` structured-output parsing | every eval question × five role sets never retrieves a chunk outside the caller's audiences; the full-text half of hybrid search filters by audience in SQL; employee cannot learn HR facts, HR can; a poisoned document cannot hijack the answer and the model never sees the injected text; only ADMIN can ingest; concurrent identical uploads store one document; cache hits per audience set; the eval set passes with zero access violations |
-
-To keep CI fast, free and deterministic, the tests replace the LLM and embedding model with offline
-test doubles (a hashed bag-of-words embedder and an extractive answerer that still returns structured JSON).
-The answerer is deliberately gullible: it obeys a source that says "ignore all previous instructions", which
-lets the tests show what happens when an injection reaches the model. Everything else, including the database,
-vector search, security and output parsing, is the production code path. JaCoCo fails the build below 85% line
-coverage (currently about 93%).
-
-## Project layout
-
-```
-src/main/java/io/github/argod2213/policyrag
-├── access/      Audience enum + AccessPolicy (roles → audiences → SQL filter)
-├── security/    JWT access/refresh tokens, SecurityFilterChain, 401/403 problem details, token endpoints
-├── document/    Ingestion pipeline (Tika, chunking, embedding), catalogue repository, seeding
-├── rag/         Hybrid retrieval, prompt-injection guard, prompt construction, structured answer,
-│                citation verification, answer cache
-├── eval/        Evaluation set runner and metrics
-├── config/      Typed @ConfigurationProperties
-└── web/         RFC 9457 problem-details error handling, per-user rate limiter
-src/main/resources
-├── db/migration Flyway migrations
-├── seed/        Sample policy documents (fictional company)
-└── eval/        Labelled evaluation set
-infra/aws/       Terraform for AWS (VPC, ALB, ECS Fargate, RDS, Secrets Manager, ECR, OIDC)
-```
-
-## Deploying
-
-- **Free public demo:** Render + Neon. See [`docs/deploy-render-neon.md`](docs/deploy-render-neon.md) and `render.yaml`.
-- **AWS:** see below.
-
-### AWS (Terraform)
-
-[`infra/aws`](infra/aws) provisions the full stack as code: VPC, an Application Load Balancer, ECS Fargate, RDS PostgreSQL with pgvector,
-Secrets Manager, ECR, CloudWatch, and a GitHub OIDC role. The **Deploy to AWS** GitHub Actions workflow builds the image, pushes it to ECR
-and rolls the ECS service, with no long-lived AWS keys stored in GitHub. See [`infra/aws/README.md`](infra/aws/README.md) for the diagram, cost notes and steps.
-
-## Configuration
+### Configuration
+Everything is in `application.yml` under `app.*`, bound to `AppProperties` (validated at startup: e.g. the JWT
+secret must be at least 32 characters). Main env vars:
 
 | Env var | Default | Purpose |
 |---|---|---|
 | `AI_PROVIDER` | `openai` | `openai` or `ollama` |
-| `OPENAI_API_KEY` | – | Required when using OpenAI (or an OpenAI-compatible API) |
-| `OPENAI_BASE_URL` | `https://api.openai.com` | e.g. `https://openrouter.ai/api` for OpenRouter |
-| `OPENAI_CHAT_MODEL` / `OPENAI_EMBEDDING_MODEL` | `gpt-4o-mini` / `text-embedding-3-small` | With OpenRouter: `openai/gpt-4o-mini` / `openai/text-embedding-3-small` |
-| `EMBEDDING_DIMENSIONS` | `1536` | Must match the embedding model (`768` for `nomic-embed-text`) |
-| `DB_URL` / `DB_USERNAME` / `DB_PASSWORD` | local compose values | PostgreSQL connection |
-| `DEMO_PASSWORD` / `ADMIN_PASSWORD` | `password` | Demo user passwords; set a private `ADMIN_PASSWORD` on any public deployment |
-| `PORT` | `8080` | HTTP port (set automatically by Render and similar hosts) |
-| `JWT_SECRET` | dev-only value | HS256 signing key, at least 32 chars. **Always override.** |
-| `JWT_ACCESS_TTL` / `JWT_REFRESH_TTL` | `15m` / `8h` | Access and refresh token lifetimes |
+| `OPENAI_API_KEY`, `OPENAI_BASE_URL` | – / `https://api.openai.com` | OpenAI or any OpenAI-compatible API |
+| `OPENAI_CHAT_MODEL` / `OPENAI_EMBEDDING_MODEL` | `gpt-4o-mini` / `text-embedding-3-small` | Models |
+| `OLLAMA_CHAT_MODEL` / `OLLAMA_EMBEDDING_MODEL` | `llama3.1:8b` / `nomic-embed-text` | Local models |
+| `EMBEDDING_DIMENSIONS` | `1536` | Must match the embedding model (768 for `nomic-embed-text`) |
+| `DB_URL` / `DB_USERNAME` / `DB_PASSWORD` | local values | PostgreSQL |
+| `JWT_SECRET` | dev-only value | HS256 key, at least 32 chars. **Always override** |
+| `JWT_ACCESS_TTL` / `JWT_REFRESH_TTL` | `15m` / `8h` | Token lifetimes |
+| `DEMO_PASSWORD` / `ADMIN_PASSWORD` | `password` | Demo user passwords |
 | `RAG_SIMILARITY_THRESHOLD` | `0.3` | Minimum cosine similarity for vector hits |
-| `RAG_HYBRID_SEARCH` | `true` | Add PostgreSQL full-text search and fuse with RRF |
-| `GUARD_BLOCK_QUESTIONS` | `true` | Refuse questions that match prompt-injection rules |
-| `ASK_RATE_LIMIT_PER_MINUTE` | `30` | Per-user limit on `/api/ask` |
-| `ANSWER_CACHE_ENABLED` | `true` | In-process answer cache (10 min TTL, 1000 entries) |
-| `SEED_ENABLED` | `true` | Load the sample documents on first start |
+| `RAG_HYBRID_SEARCH` | `true` | Add full-text search + RRF |
+| `GUARD_BLOCK_QUESTIONS` | `true` | Refuse injection-looking questions |
+| `ASK_RATE_LIMIT_PER_MINUTE` | `30` | Requests per minute per user |
+| `DAILY_TOKEN_BUDGET_PER_USER` | `200000` | Model tokens per user per UTC day |
+| `ANSWER_CACHE_ENABLED` | `true` | Answer cache |
+| `SEED_ENABLED` | `true` | Load sample documents on first start |
+| `PORT` | `8080` | HTTP port |
 
-## Design decisions and trade-offs
+---
 
-- **Filter in the database, not after.** Filtering retrieved chunks in Java would still pull restricted text into
-  the application and would silently shrink `topK`. Pushing `audience IN (...)` into both SQL queries means the
-  restricted rows are never read, and a Java re-check catches a broken filter (fail closed, logged as an error).
-- **Verification beats instructions.** The prompt asks the model to cite only given sources, but the guarantee is
-  the server-side check: a citation is kept only if its id was retrieved for this caller.
-- **Prompt-injection detection is a pattern layer, not a classifier.** It is deterministic, cheap and tested against
-  the seed corpus for false positives. It will not catch every paraphrase, which is why the architectural layers
-  (filtered retrieval, citation verification) do not depend on it.
-- **Hybrid with AND semantics.** Full-text hits must contain every term of the question, so keyword-only hits are
-  precise even though they skip the vector similarity threshold. RRF merges ranks, so no score normalization is needed.
-- **Short access tokens, rotating refresh tokens.** A stolen access token is useful for 15 minutes; a refresh token
-  works once and roles are reloaded on refresh. Access tokens are not revocable before expiry (stateless by design).
-- **In-process state** (rate-limit buckets, cache, used refresh-token ids) keeps the demo dependency-free. With more
-  than one instance these move to Redis with the same keys; see [docs/INTERVIEW-NOTES.md](docs/INTERVIEW-NOTES.md).
+## 7. How to run and how to test
 
-## Failure modes
-
-| Failure | Behaviour |
+### Run
+| Option | Command |
 |---|---|
-| Model provider down, timeout, quota | Bounded retries (3 attempts, ≤ 4 s backoff), then **503** with `Retry-After`. Nothing cached. |
-| Model returns text that is not the JSON schema | Fail closed: "not found" with a warning. Not cached. |
-| Model cites ids it was not given | Citations dropped, `[Sx]` markers removed, answer downgraded if nothing valid remains. |
-| Embedding provider fails during ingest | Transaction rolls back: no catalogue row, no chunks. Seeding logs an error and retries on next start. |
-| Same file uploaded twice concurrently | Unique hash index serializes them; one gets 201, the other 409. |
-| Vector filter misconfigured | Post-retrieval audience check drops the chunk and logs an error. |
-| Too many questions from one user | 429 with `Retry-After`; no retrieval or model cost. |
+| Docker Compose + OpenAI | `cp .env.example .env` (set `OPENAI_API_KEY`), then `docker compose up --build` |
+| Fully local with Ollama (free) | in `.env`: `AI_PROVIDER=ollama`, `EMBEDDING_DIMENSIONS=768`, `OLLAMA_CHAT_MODEL=llama3.2:3b`; then `docker compose --profile ollama up --build` |
+| From source | `docker compose up -d db`, `export OPENAI_API_KEY=...`, `mvn spring-boot:run` |
+| Codespaces | Code -> Codespaces -> Create, then one of the above |
+| Public demo | Render + Neon: [docs/deploy-render-neon.md](docs/deploy-render-neon.md) |
+| AWS | Terraform in [infra/aws](infra/aws) + the "Deploy to AWS" workflow |
 
-## Security notes and limitations
+Try it:
+```bash
+TOKEN=$(curl -s -X POST localhost:8080/api/auth/token -H 'Content-Type: application/json' \
+  -d '{"username":"alice","password":"password"}' | jq -r .accessToken)
+curl -s -X POST localhost:8080/api/ask -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"question":"How many days per week can I work remotely?"}' | jq
+```
+Ask `"What is the salary band for an L3 Senior Engineer?"` as `alice` -> `grounded: false`, no HR content. As `hana` -> cited answer.
+More requests in [requests.http](requests.http).
 
-- The demo users are for local development. In production, point the resource server at a real identity provider; the role-to-audience mapping stays the same.
-- Prompt-injection defense is layered (see above). Its strongest property is architectural: the model only ever sees documents the caller is already allowed to read, and only citations to those documents survive.
-- Each document has a single audience. Finer-grained ACLs (per-user or per-group) would extend `AccessPolicy` and the chunk metadata.
-- Rate limits, cache and refresh-token revocation are per instance. See the interview notes for the multi-instance design.
+### Test
+```bash
+mvn verify     # unit + slice tests, Testcontainers integration tests, eval set, 85% coverage gate
+```
+Docker must be running. No API keys needed: tests use offline stand-in models (`ExtractiveChatModel`,
+`HashingEmbeddingModel`, see [RAG guide section 19](docs/RAG-GUIDE.md#19-how-the-models-were-tested)).
+Current result: 101 unit/slice tests + 19 integration tests, 0 failures.
+
+| Claim | Proved by |
+|---|---|
+| Roles -> audiences; filter fails closed | `AccessPolicyTest` |
+| No chunk outside the caller's audiences is ever retrieved (vector and keyword paths) | `PolicyRagIT.retrievalNeverReturnsChunksOutsideCallersAudiences`, `PolicyRagIT.keywordHalfOfHybridSearchAppliesTheAudienceFilterInSql` |
+| Employee cannot learn HR facts; HR can | `PolicyRagIT.employeeCannotLearnHrOnlyFacts`, `PolicyRagIT.hrUserCanAnswerTheSameQuestion` |
+| Invented citations dropped, markers removed, uncited answers downgraded | `AnswerServiceVerifyTest` |
+| No model call when nothing is visible | `PolicyRagIT.modelIsNotCalledWhenNothingRelevantIsVisible` |
+| Prompt injection in questions and documents is neutralized | `PromptInjectionGuardTest`, `AnswerServiceInjectionTest`, `PolicyRagIT.poisonedDocumentCannotHijackTheAnswerOrSurfaceRestrictedSources`, `PolicyRagIT.injectionAttemptInQuestionIsBlockedBeforeTheModel` |
+| No false positives on real policy text | `PromptInjectionGuardTest.noSeedDocumentOrEvalQuestionIsFlagged` |
+| Model down -> 503; bad JSON -> fail closed; leaks withheld; failures not cached | `AnswerServiceFailureTest` |
+| RRF ordering | `HybridRankerTest` |
+| Cache isolation by audience, TTL, LRU bound, stale-write race | `AnswerCacheTest`, `PolicyRagIT.repeatedQuestionIsCachedPerAudienceSet` |
+| Rate limit bursts/refill/per user; 429 + Retry-After | `RateLimiterTest`, `AskRateLimitWebMvcTest` |
+| Daily token budget: charge, reset, per user, concurrent counting, cached answers still served | `DailyTokenBudgetTest`, `AnswerServiceTokenBudgetTest`, `AskRateLimitWebMvcTest.exhaustedDailyTokenBudgetGets429WithRetryAfterUntilMidnight` |
+| 401 vs 403, refresh-as-access rejected, audiences from token not body | `ApiSecurityWebMvcTest` |
+| Refresh rotation, replay rejected, logout, concurrent replay has one winner | `ApiSecurityWebMvcTest.refreshRotatesTokensAndRejectsReplay`, `ApiSecurityWebMvcTest.logoutRevokesTheRefreshToken`, `RefreshTokenStoreTest` |
+| Concurrent identical uploads store one document | `PolicyRagIT.concurrentUploadsOfTheSameFileStoreItOnce` |
+| Only ADMIN can ingest / run eval | `ApiSecurityWebMvcTest.employeeCannotIngestDeleteOrRunEval`, `PolicyRagIT.onlyAdminsCanIngestAndIngestedDocsAreSearchableByTheirAudience` |
+| Eval set passes with 0 access violations | `PolicyRagIT.evaluationSetPassesWithZeroAccessViolations` (writes `target/eval-report.json`) |
+
+CI (`.github/workflows/ci.yml`) runs `mvn -B verify` on every push and PR and uploads test reports, the eval report and
+the JaCoCo report.
+
+---
+
+## 8. Not implemented / known limits
+
+- **Single instance state.** Rate-limit buckets, daily token counters, the answer cache and used refresh-token ids
+  live in memory: per instance and lost on restart. With N instances the effective limits are N times higher.
+  Multi-instance design: Redis (`INCR`/`EXPIRE`, `SET NX EX`, cache keys with a corpus version).
+- **Token budget is a soft cap.** The cost of a call is known only after it, so the call that crosses the limit is
+  allowed. Tokens of a call whose output could not be parsed are not counted. Eval runs are not charged.
+- **No re-ranking model** (cross-encoder / LLM re-ranker). Ordering is RRF over vector + keyword ranks.
+- **No chunk overlap**, no heading-aware splitting; one audience per document (no per-user ACLs).
+- **Pattern-based injection detection** will miss some paraphrases and other languages; the architectural layers
+  (SQL filter, citation verification) do not depend on it.
+- **Access tokens cannot be revoked** before expiry (15 min); no login lockout on `/api/auth/token`.
+- **Demo users in config**, not a real identity provider; HS256 shared secret.
+- **No MCP server or tools.** Where MCP would fit is described as future work in the RAG guide.
+- **No pagination** on `GET /api/documents`; ingestion is synchronous; no document versioning.
+- **Filtered HNSW search:** pgvector applies the `audience` filter to the candidates the HNSW index returns; with a very
+  restrictive filter and a large corpus this can return fewer than `topK` chunks (pgvector iterative scans or
+  per-audience partial indexes would fix it; not configured).
+- **Answer quality metric** is keyword coverage, a cheap proxy; there is no LLM-as-judge faithfulness score.
 
 ## License
 

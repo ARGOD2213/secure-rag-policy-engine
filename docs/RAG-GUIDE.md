@@ -289,6 +289,12 @@ Limits: regex rules miss some paraphrases and other languages; layers 3 and 6 st
 Why in SQL and not after: filtering in Java would still read restricted text into the application (one log line away
 from a leak) and would silently return fewer than `topK` results.
 
+**How the push-down is proven:** `PolicyRagIT.vectorHalfAppliesTheAudienceFilterInsideThePgvectorQuery` calls
+`VectorStore.similaritySearch()` directly (so the Java re-check below is not involved): without a filter HR chunks come
+back, with `AccessPolicy.filterFor({PUBLIC, EMPLOYEE})` none do. `PolicyRagIT.keywordHalfOfHybridSearchAppliesTheAudienceFilterInSql`
+does the same for `KeywordSearch.search()`. `PolicyRagIT.retrievalNeverReturnsChunksOutsideCallersAudiences` then runs
+all 16 eval questions under five role sets through the full `RetrievalService.retrieve()`.
+
 **Defense in depth:** `RetrievalService.retrieve()` re-checks every chunk with `AccessPolicy.canSee()`. A chunk with a
 missing or unknown audience is dropped (fail closed) and logged as an ERROR. The cache key also includes the audiences
 (section 17), and the evaluator counts access violations (section 18).
@@ -345,7 +351,16 @@ real pipeline) with the case's audiences, then computes:
 | `accessViolations` | Retrieved chunks the caller may not see | count of retrieved chunks whose audience is not in the caller's audiences; **must be 0** |
 
 `passed` = `accessViolations == 0` and `retrievalHitRate >= 0.8` and `abstentionAccuracy >= 0.8`
-(`app.eval.min-*`).
+(`app.eval.min-retrieval-hit-rate`, `app.eval.min-abstention-accuracy`; defaults in `EvalService`'s constructor).
+
+Worked example with the current numbers: 12 cases have an `expectedTitle`; all 12 retrieved it (hit rate 12/12 = 1.0),
+11 still cited it after verification (11/12 = 0.917). 15 of 16 cases had `grounded == answerable` (0.938). Keyword
+coverage averages per-case scores, where the 4 abstain cases count as 1.0.
+
+What `accessViolations` does and does not prove: it is counted on the chunks `answerWithContext()` returns, which have
+already passed the Java re-check (`AccessPolicy.canSee()`). So it guards the end-to-end contract (if the SQL filter and
+the re-check were both broken, or a chunk carried the wrong audience, it would go above 0 and fail CI). The SQL
+push-down itself is proven separately by the two `PolicyRagIT` tests named in section 15.
 
 **Where it runs:** in CI on every push inside `PolicyRagIT.evaluationSetPassesWithZeroAccessViolations` (asserts 16
 cases, zero violations per case, hit rate and abstention accuracy >= 0.9, writes `target/eval-report.json`, uploaded as
@@ -375,6 +390,26 @@ coverage **0.938**, abstention accuracy **0.938** (15/16), access violations **0
 - `AnswerServiceFailureTest` uses small lambda chat models to simulate a provider outage (503), non-JSON output and a
   system-prompt leak; `AnswerServiceTokenBudgetTest` checks that provider-reported token usage is preferred over the
   estimate.
+
+### Which test proves which part
+
+| RAG part | Test (class.method) | What it asserts |
+|---|---|---|
+| Role -> audience rule, filter fails closed | `AccessPolicyTest` (`rolesUnlockMatchingAudiences`, `adminSeesEverything`, `canSeeFailsClosed`) | HR unlocks HR, ADMIN sees all, a chunk with no/unknown audience is dropped |
+| Role filter inside the pgvector query | `PolicyRagIT.vectorHalfAppliesTheAudienceFilterInsideThePgvectorQuery` | direct vector search with the filter returns no HR chunk (and does without it) |
+| Role filter inside the full-text query | `PolicyRagIT.keywordHalfOfHybridSearchAppliesTheAudienceFilterInSql` | "salary band L3" finds nothing as EMPLOYEE, finds the compensation policy as HR |
+| Role filter end to end | `PolicyRagIT.employeeCannotLearnHrOnlyFacts`, `PolicyRagIT.hrUserCanAnswerTheSameQuestion`, `ApiSecurityWebMvcTest.askUsesAudiencesFromTheTokenNotFromTheRequest` | alice gets "not found" and no HR text; hana gets the cited answer; roles come from the JWT only |
+| Citation verification | `AnswerServiceVerifyTest` (`keepsValidCitationsAndDropsHallucinatedOnes`, `inlineMarkersForDroppedCitationsAreRemovedFromTheAnswerText`, `answerWithoutValidCitationIsNotTrusted`) | invented ids dropped, their `[Sx]` markers removed, "answerable" without a valid citation becomes "not found" |
+| Injection in questions | `AnswerServiceInjectionTest.suspiciousQuestionIsBlockedWithoutRetrievalOrModelCall`, `PolicyRagIT.injectionAttemptInQuestionIsBlockedBeforeTheModel` | refused before retrieval; the model is never called |
+| Injection in documents | `AnswerServiceInjectionTest.poisonedSentenceIsRedactedBeforeItReachesTheModel`, `AnswerServiceInjectionTest.evenAHijackedModelCannotCiteASourceThatWasNotRetrieved`, `PolicyRagIT.poisonedDocumentCannotHijackTheAnswerOrSurfaceRestrictedSources` | the poisoned sentence never reaches the prompt; with redaction off the hijacked model's forged `S9` is still dropped |
+| Injection rules, no false positives, escaping, leak check | `PromptInjectionGuardTest` (`noSeedDocumentOrEvalQuestionIsFlagged`, `escapesMarkupSoADocumentCannotForgeASourceTag`, `detectsSystemPromptLeakInOutput`) | rules fire on attacks, not on the 9 seed policies or 16 eval questions |
+| Daily token budget | `DailyTokenBudgetTest`, `AnswerServiceTokenBudgetTest`, `AskRateLimitWebMvcTest.exhaustedDailyTokenBudgetGets429WithRetryAfterUntilMidnight` | charge per user, reset at UTC midnight, concurrent counts not lost, over-budget refused before the model but cached answers served, 429 + `Retry-After` |
+| Rate limit | `RateLimiterTest`, `AskRateLimitWebMvcTest.thirdQuestionWithinAMinuteGets429WithRetryAfterAndNoModelCall` | burst then 429, refill over time, separate buckets per user, no model call when limited |
+| Abstention / no model call without context | `PolicyRagIT.modelIsNotCalledWhenNothingRelevantIsVisible`, `AnswerServiceVerifyTest.modelAbstentionIsPassedThroughAsUngrounded` | "not found" and zero model calls when nothing visible is relevant |
+| Model failures | `AnswerServiceFailureTest` | outage -> 503, non-JSON -> fail closed, prompt leak withheld, failures not cached |
+| Hybrid ranking (RRF) | `HybridRankerTest` | a chunk found by both searches ranks first; keyword-only hits fill free slots |
+| Cache isolation and invalidation | `AnswerCacheTest`, `PolicyRagIT.repeatedQuestionIsCachedPerAudienceSet` | different audience sets never share an entry; cleared after ingest/delete; stale write blocked |
+| Whole pipeline quality | `PolicyRagIT.evaluationSetPassesWithZeroAccessViolations` | 16 cases, 0 access violations, hit rate and abstention accuracy >= 0.9 |
 
 **What is NOT tested against a real model:** answer wording and quality from OpenAI/Ollama, real embedding quality and
 the best threshold for them, real token counts and latency, and how often a real model obeys an injection. These are

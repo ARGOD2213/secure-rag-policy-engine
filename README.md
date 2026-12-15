@@ -507,12 +507,13 @@ mvn verify     # unit + slice tests, Testcontainers integration tests, eval set,
 ```
 Docker must be running. No API keys needed: tests use offline stand-in models (`ExtractiveChatModel`,
 `HashingEmbeddingModel`, see [RAG guide section 19](docs/RAG-GUIDE.md#19-how-the-models-were-tested)).
-Current result: 108 unit/slice tests + 20 integration tests, 0 failures.
+Current result: 108 unit/slice tests + 21 integration tests, 0 failures.
 
 | Claim | Proved by |
 |---|---|
 | Roles -> audiences; filter fails closed | `AccessPolicyTest` |
-| No chunk outside the caller's audiences is ever retrieved (vector and keyword paths) | `PolicyRagIT.retrievalNeverReturnsChunksOutsideCallersAudiences`, `PolicyRagIT.keywordHalfOfHybridSearchAppliesTheAudienceFilterInSql` |
+| No chunk outside the caller's audiences is ever retrieved (vector and keyword paths) | `PolicyRagIT.retrievalNeverReturnsChunksOutsideCallersAudiences` |
+| The audience filter runs **inside SQL** (not only the Java re-check): pgvector query and full-text query | `PolicyRagIT.vectorHalfAppliesTheAudienceFilterInsideThePgvectorQuery`, `PolicyRagIT.keywordHalfOfHybridSearchAppliesTheAudienceFilterInSql` |
 | Employee cannot learn HR facts; HR can | `PolicyRagIT.employeeCannotLearnHrOnlyFacts`, `PolicyRagIT.hrUserCanAnswerTheSameQuestion` |
 | Invented citations dropped, markers removed, uncited answers downgraded | `AnswerServiceVerifyTest` |
 | No model call when nothing is visible | `PolicyRagIT.modelIsNotCalledWhenNothingRelevantIsVisible` |

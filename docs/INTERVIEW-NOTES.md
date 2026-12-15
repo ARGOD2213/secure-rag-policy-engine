@@ -75,6 +75,12 @@ PostgreSQL. The Java re-check exists only to fail closed if the filter is ever m
 against a real pgvector database and asserts that every chunk's audience is visible to the caller. The evaluator
 counts `accessViolations` per case; CI fails if any case has one.
 
+**But the Java re-check would hide a missing SQL filter. How do you know the filter is really in the query?**
+`PolicyRagIT.vectorHalfAppliesTheAudienceFilterInsideThePgvectorQuery` calls `VectorStore.similaritySearch()`
+directly, so `AccessPolicy.canSee()` is not involved: without a filter the search returns HR chunks, with
+`AccessPolicy.filterFor()` for an employee it returns none. `PolicyRagIT.keywordHalfOfHybridSearchAppliesTheAudienceFilterInSql`
+proves the same for the full-text query.
+
 ---
 
 ## Answers and citations

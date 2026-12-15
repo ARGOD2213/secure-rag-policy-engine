@@ -623,7 +623,7 @@ secret must be at least 32 characters). Main env vars:
 | Env var | Default | Purpose |
 |---|---|---|
 | `AI_PROVIDER` | `openai` | `openai` or `ollama` |
-| `OPENAI_API_KEY`, `OPENAI_BASE_URL` | – / `https://api.openai.com` | OpenAI or any OpenAI-compatible API |
+| `OPENAI_API_KEY`, `OPENAI_BASE_URL` | – / `https://api.openai.com` | OpenAI or any OpenAI-compatible API. Spaces or a line break pasted around the key are removed at startup (`config/ApiKeyTrimmer`) |
 | `OPENAI_CHAT_MODEL` / `OPENAI_EMBEDDING_MODEL` | `gpt-4o-mini` / `text-embedding-3-small` | Models |
 | `OLLAMA_CHAT_MODEL` / `OLLAMA_EMBEDDING_MODEL` | `llama3.1:8b` / `nomic-embed-text` | Local models |
 | `EMBEDDING_DIMENSIONS` | `1536` | Must match the embedding model (768 for `nomic-embed-text`) |

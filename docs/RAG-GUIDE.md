@@ -23,7 +23,7 @@ flowchart TD
     C -- "already stored" --> X1["409 Conflict<br/>DuplicateDocumentException"]
     C -- new --> D["extractText()<br/>Markdown/text: UTF-8<br/>PDF/DOCX/HTML: Apache Tika"]
     D --> E["normalize()<br/>line endings, tabs, blank lines"]
-    E --> F["chunk()<br/>TokenTextSplitter ~350 tokens<br/>+ metadata: document_id, title, audience, chunk_index, source"]
+    E --> F["chunk()<br/>TokenTextSplitter ~350 tokens<br/>addOverlap(): last 40 words of the previous chunk<br/>+ metadata: document_id, title, audience, chunk_index, source"]
     F --> G["PolicyDocumentRepository.insert()<br/>unique content_sha256"]
     G -- "duplicate key (concurrent upload)" --> X2["409 Conflict"]
     G --> H["VectorStore.add(chunks)<br/>embedding model call + INSERT into vector_store"]
@@ -99,15 +99,33 @@ Empty text after extraction (e.g. a scanned PDF with no text layer) -> 400. **No
 - Once a chunk has at least **200 characters** (`min-chunk-size-chars`), the splitter cuts at the next sentence end
   (`.`, `!`, `?`, newline), so rules are not cut mid-sentence.
 - Chunks shorter than 10 characters are not embedded (`min-chunk-length-to-embed`).
-- **Overlap: none.** `TokenTextSplitter` does not overlap chunks.
+- **Overlap: 40 words** (`app.ingestion.chunk-overlap-words`, env `CHUNK_OVERLAP_WORDS`, 0 = off).
+  `TokenTextSplitter` itself does not overlap, so `DocumentIngestionService.addOverlap()` does it after splitting:
+  every chunk except the first starts with the last 40 words of the chunk before it (taken from the original pieces,
+  so overlap never stacks). Example with 2 words: `["a b c d", "e f"]` -> `["a b c d", "c d\ne f"]`.
 
 **Why 350:** policy documents are short sections with one rule each; ~350 tokens usually holds one complete rule plus
 its heading. Much bigger chunks mix several topics into one vector (blurry embedding, more irrelevant text sent to the
 model, more cost). Much smaller chunks cut a rule in half and lose the heading that gives it context.
 
-**Overlap trade-off:** overlap (e.g. 10-20%) helps when a fact spans a chunk boundary, at the cost of more storage and
-duplicate text in the prompt. **Not implemented** here; heading-aware or overlapping splitting is the next step for long
-documents.
+**Overlap trade-off:** 40 words is about 15% of a 350-token chunk. It helps when a rule starts at the end of one chunk
+and finishes in the next: the second chunk then carries the start of the rule, so it embeds and reads correctly on its
+own. Cost: a little more text to embed and store, and when two neighbouring chunks are both retrieved, those words
+appear twice in the prompt. The chunk count does not change. Words, not tokens, because a word count is easy to explain
+and never cuts a word in half.
+
+**Changing chunking needs re-ingestion.** Chunk size and overlap are applied when a document is ingested. Existing
+`vector_store` rows keep their old split, so after changing these settings delete and re-upload the affected documents
+(re-uploading the same file without deleting it returns 409, the duplicate check). The seed policies are loaded only
+into an empty catalogue (`SeedDataLoader.run()`), so to re-chunk them start with an empty database. Each seed policy is
+shorter than one chunk, so overlap does not change the seed corpus or the eval numbers.
+
+**Tests:** `DocumentChunkingTest` (`eachChunkAfterTheFirstStartsWithTheLastWordsOfThePreviousOne`,
+`longDocumentIsSplitIntoOverlappingChunksWithTheSameMetadataAsBefore`, `zeroOverlapOrASingleChunkLeavesThePiecesUnchanged`,
+`shortDocumentStaysOneChunkSoTheSeedCorpusIsUnchanged`).
+
+**Not implemented:** heading-aware splitting (cutting at Markdown `##` headings and repeating the heading in each
+chunk).
 
 Each chunk gets metadata: `document_id`, `title`, `audience`, `chunk_index`, `source` (see section 7).
 
@@ -437,6 +455,7 @@ coverage **0.938**, abstention accuracy **0.938** (15/16), access violations **0
 | Abstention / no model call without context | `PolicyRagIT.modelIsNotCalledWhenNothingRelevantIsVisible`, `AnswerServiceVerifyTest.modelAbstentionIsPassedThroughAsUngrounded` | "not found" and zero model calls when nothing visible is relevant |
 | Model failures | `AnswerServiceFailureTest` | outage -> 503, non-JSON -> fail closed, prompt leak withheld, failures not cached |
 | Hybrid ranking (RRF) | `HybridRankerTest` | a chunk found by both searches ranks first; keyword-only hits fill free slots |
+| Chunk overlap | `DocumentChunkingTest` | every chunk after the first starts with the last N words of the previous one; metadata and chunk indexes unchanged; short documents stay one chunk |
 | Re-ranking | `RerankerTest`, `RetrievalServiceTest.rerankerMovesTheChunkThatCoversTheQuestionAboveHigherRankedNoise` | a candidate covering the question's terms moves above higher-ranked noise; weight 0 keeps the order; 20 candidates fetched, `topK` kept |
 | Cache isolation and invalidation | `AnswerCacheTest`, `PolicyRagIT.repeatedQuestionIsCachedPerAudienceSet` | different audience sets never share an entry; cleared after ingest/delete; stale write blocked |
 | Whole pipeline quality | `PolicyRagIT.evaluationSetPassesWithZeroAccessViolations` | 16 cases, 0 access violations, hit rate and abstention accuracy >= 0.9 |

@@ -23,8 +23,15 @@ gate runs in CI against a real pgvector database.
 at a sentence end once a chunk has at least 200 characters (`app.ingestion.*`). Policy text is made of short
 sections with one rule each, so 350 tokens usually holds one complete rule plus its heading. Much larger chunks
 dilute the embedding (several topics in one vector) and send more irrelevant text to the model; much smaller chunks
-cut rules in half and lose the heading that gives them context. There is no overlap between chunks in this
-splitter; for long documents with rules that span sections, overlap or heading-aware splitting is the next step.
+cut rules in half and lose the heading that gives them context. Chunks overlap by 40 words
+(`DocumentIngestionService.addOverlap()`, `app.ingestion.chunk-overlap-words`): each chunk after the first starts with
+the last 40 words of the previous one, so a rule cut at a boundary keeps its context; the cost is a little duplicate
+text. Heading-aware splitting is not implemented. Proof: `DocumentChunkingTest`.
+
+**What happens to existing documents when you change chunk size or overlap?**
+Nothing: chunking runs at ingestion, so old `vector_store` rows keep their old split. To re-chunk, delete the document
+and upload it again (uploading the same bytes without deleting returns 409). Seed policies load only into an empty
+catalogue, so re-chunking them means starting from an empty database. Same rule as changing the embedding model.
 Every chunk carries `document_id`, `title`, `audience`, `chunk_index` and `source` metadata.
 
 **Which embeddings, how many dimensions?**

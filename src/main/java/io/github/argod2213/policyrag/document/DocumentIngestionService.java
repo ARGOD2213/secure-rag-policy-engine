@@ -21,6 +21,7 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
@@ -49,6 +50,7 @@ public class DocumentIngestionService {
     private final VectorStore vectorStore;
     private final PolicyDocumentRepository repository;
     private final TokenTextSplitter splitter;
+    private final int overlapWords;
     private final ApplicationEventPublisher events;
 
     public DocumentIngestionService(VectorStore vectorStore, PolicyDocumentRepository repository,
@@ -59,7 +61,7 @@ public class DocumentIngestionService {
         AppProperties.Ingestion cfg = properties.ingestion();
         // Chunks of about 350 tokens (app.ingestion.chunk-size-tokens). Once a chunk has at least
         // minChunkSizeChars characters, the splitter cuts at the next sentence end so a rule is not
-        // split mid-sentence. This splitter has no overlap between chunks.
+        // split mid-sentence. The splitter itself has no overlap; chunk() adds it (addOverlap()).
         this.splitter = TokenTextSplitter.builder()
                 .withChunkSize(cfg.chunkSizeTokens())
                 .withMinChunkSizeChars(cfg.minChunkSizeChars())
@@ -67,6 +69,7 @@ public class DocumentIngestionService {
                 .withMaxNumChunks(10_000)
                 .withKeepSeparator(true)
                 .build();
+        this.overlapWords = cfg.chunkOverlapWords();
     }
 
     /**
@@ -132,7 +135,12 @@ public class DocumentIngestionService {
     }
 
     List<Document> chunk(UUID documentId, IngestCommand command, String text) {
-        List<Document> pieces = splitter.apply(List.of(new Document(text)));
+        List<String> pieces = new ArrayList<>();
+        for (Document piece : splitter.apply(List.of(new Document(text)))) {
+            pieces.add(piece.getText());
+        }
+        pieces = addOverlap(pieces, overlapWords);
+
         List<Document> chunks = new ArrayList<>(pieces.size());
         for (int chunkIndex = 0; chunkIndex < pieces.size(); chunkIndex++) {
             // This metadata is what retrieval filters on (audience) and what citations show (title, index).
@@ -142,9 +150,42 @@ public class DocumentIngestionService {
                     AccessPolicy.AUDIENCE_KEY, command.audience().name(),
                     CHUNK_INDEX_KEY, chunkIndex,
                     SOURCE_KEY, command.sourceName());
-            chunks.add(new Document(pieces.get(chunkIndex).getText(), metadata));
+            chunks.add(new Document(pieces.get(chunkIndex), metadata));
         }
         return chunks;
+    }
+
+    /**
+     * Chunk overlap: every chunk except the first starts with the last {@code overlapWords} words of
+     * the chunk before it (taken from the original pieces, so overlap never stacks up).
+     *
+     * <p>Why: a rule that starts at the end of one chunk and finishes in the next is otherwise split
+     * in two, and neither half embeds or reads well on its own. The repeated words give the second
+     * chunk that context. Cost: a little more text to embed and store, and two neighbouring chunks
+     * retrieved together repeat those words in the prompt. The chunk count does not change.
+     *
+     * <p>Example with {@code overlapWords = 2}: {@code ["a b c d", "e f"]} becomes
+     * {@code ["a b c d", "c d
+e f"]}.
+     */
+    static List<String> addOverlap(List<String> pieces, int overlapWords) {
+        if (overlapWords <= 0 || pieces.size() < 2) {
+            return pieces;
+        }
+        List<String> result = new ArrayList<>(pieces.size());
+        result.add(pieces.get(0));
+        for (int index = 1; index < pieces.size(); index++) {
+            String previousTail = lastWords(pieces.get(index - 1), overlapWords);
+            result.add(previousTail + "\n" + pieces.get(index));
+        }
+        return result;
+    }
+
+    /** The last {@code count} whitespace-separated words of {@code text} (all of it if shorter). */
+    private static String lastWords(String text, int count) {
+        String[] words = text.strip().split("\\s+");
+        int start = Math.max(0, words.length - count);
+        return String.join(" ", Arrays.copyOfRange(words, start, words.length));
     }
 
     private String extractText(IngestCommand command) {

@@ -364,8 +364,10 @@ Response: `201 Created` with the `PolicyDocument`. Duplicate: `409` with `existi
 1. `sha256(content)` and `PolicyDocumentRepository.findBySha256()`: already stored -> 409 with its id.
 2. `extractText()`: Markdown/text read as UTF-8; anything else (PDF, DOCX, HTML) through Apache Tika
    (`TikaDocumentReader`). `normalize()` cleans line endings, tabs and extra blank lines. Empty text -> 400.
-3. `chunk()`: `TokenTextSplitter` cuts ~350-token chunks and stamps each with `document_id`, `title`, `audience`,
-   `chunk_index`, `source`.
+3. `chunk()`: `TokenTextSplitter` cuts ~350-token chunks, `addOverlap()` repeats the last 40 words of each chunk at
+   the start of the next (`app.ingestion.chunk-overlap-words`), and each chunk is stamped with `document_id`, `title`,
+   `audience`, `chunk_index`, `source`. Chunking settings apply to new uploads only: after changing them, delete and
+   re-upload documents to re-chunk them.
 4. `PolicyDocumentRepository.insert()` writes the catalogue row **before** the embedding call.
 5. `VectorStore.add(chunks)` calls the embedding model and inserts rows into `vector_store` (same transaction).
 6. Publishes `CorpusChangedEvent`; `AnswerCache.onCorpusChanged()` clears the cache **after commit**.
@@ -621,6 +623,7 @@ secret must be at least 32 characters). Main env vars:
 | `DEMO_PASSWORD` / `ADMIN_PASSWORD` | `password` | Demo user passwords |
 | `RAG_SIMILARITY_THRESHOLD` | `0.3` | Minimum cosine similarity for vector hits |
 | `RAG_HYBRID_SEARCH` | `true` | Add full-text search + RRF |
+| `CHUNK_OVERLAP_WORDS` | `40` | Words repeated from the previous chunk (0 = off); applies to new uploads only |
 | `RAG_RERANK` | `true` | Re-rank 20 candidates by question-term overlap, keep top-k (`app.rag.rerank.*`) |
 | `GUARD_BLOCK_QUESTIONS` | `true` | Refuse injection-looking questions |
 | `ASK_RATE_LIMIT_PER_MINUTE` | `30` | Requests per minute per user |
@@ -659,7 +662,7 @@ mvn verify     # unit + slice tests, Testcontainers integration tests, eval set,
 ```
 Docker must be running. No API keys needed: tests use offline stand-in models (`ExtractiveChatModel`,
 `HashingEmbeddingModel`, see [RAG guide section 19](docs/RAG-GUIDE.md#19-how-the-models-were-tested)).
-Current result: 124 unit/slice tests + 28 integration tests, 0 failures.
+Current result: 128 unit/slice tests + 28 integration tests, 0 failures.
 
 | Claim | Proved by |
 |---|---|
@@ -674,6 +677,7 @@ Current result: 124 unit/slice tests + 28 integration tests, 0 failures.
 | No false positives on real policy text | `PromptInjectionGuardTest.noSeedDocumentOrEvalQuestionIsFlagged` |
 | Model down -> 503; bad JSON -> fail closed; leaks withheld; failures not cached | `AnswerServiceFailureTest` |
 | RRF ordering | `HybridRankerTest` |
+| Chunk overlap: last N words of the previous chunk, same metadata, short docs stay one chunk | `DocumentChunkingTest` |
 | Re-ranking moves the chunk that covers the question up; weight 0 keeps the order | `RerankerTest`, `RetrievalServiceTest.rerankerMovesTheChunkThatCoversTheQuestionAboveHigherRankedNoise` |
 | Cache isolation by audience, TTL, LRU bound, stale-write race | `AnswerCacheTest`, `PolicyRagIT.repeatedQuestionIsCachedPerAudienceSet` |
 | Rate limit bursts/refill/per user; 429 + Retry-After | `RateLimiterTest`, `AskRateLimitWebMvcTest` |
@@ -698,6 +702,7 @@ the JaCoCo report.
 |---|---|
 | **RAG** | Retrieve relevant passages first, then let the LLM answer only from them |
 | **Chunk** | A ~350-token piece of a document; the unit that is embedded, searched and cited |
+| **Chunk overlap** | The last 40 words of a chunk repeated at the start of the next, so a rule cut at a boundary keeps its context |
 | **Embedding** | A list of numbers representing the meaning of a text; similar meaning = similar direction |
 | **Cosine similarity / distance** | How close two embeddings point; similarity = 1 - distance |
 | **HNSW** | The graph index pgvector uses to find nearest embeddings fast (approximate) |
@@ -731,7 +736,8 @@ the JaCoCo report.
   numbers are lost with the reply). Eval runs are not charged.
 - **Re-ranking is lexical** (`Reranker`: rank position + question-term overlap), not a cross-encoder or LLM
   re-ranker; it matches words, not meaning, and does no MMR / near-duplicate removal.
-- **No chunk overlap**, no heading-aware splitting; one audience per document (no per-user ACLs).
+- **Chunking:** fixed-size chunks with a 40-word overlap, no heading-aware splitting; changing chunk settings needs a
+  re-upload of existing documents. One audience per document (no per-user ACLs).
 - **Pattern-based injection detection** will miss some paraphrases and other languages; the architectural layers
   (SQL filter, citation verification) do not depend on it.
 - **Access tokens cannot be revoked** before expiry (15 min). Login lockout is per username only (no per-IP limit).

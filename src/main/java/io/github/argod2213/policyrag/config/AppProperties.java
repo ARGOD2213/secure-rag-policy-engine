@@ -3,6 +3,7 @@ package io.github.argod2213.policyrag.config;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.DecimalMax;
 import jakarta.validation.constraints.DecimalMin;
+import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
@@ -73,9 +74,15 @@ public record AppProperties(@Valid @NotNull Security security,
                          @DecimalMin("0.0") @DecimalMax("1.0") @DefaultValue("0.5") double lexicalWeight) {
     }
 
+    /**
+     * Chunking settings. {@code chunkOverlapWords}: how many words from the end of the previous chunk
+     * are repeated at the start of the next one (0 = no overlap). Changing any of these affects only
+     * documents ingested afterwards; existing chunks keep their old split until re-ingested.
+     */
     public record Ingestion(@Min(50) @DefaultValue("350") int chunkSizeTokens,
                             @Min(1) @DefaultValue("200") int minChunkSizeChars,
-                            @Min(1) @DefaultValue("10") int minChunkLengthToEmbed) {
+                            @Min(1) @DefaultValue("10") int minChunkLengthToEmbed,
+                            @Min(0) @Max(200) @DefaultValue("40") int chunkOverlapWords) {
     }
 
     /** Prompt-injection defenses, see {@code PromptInjectionGuard}. */

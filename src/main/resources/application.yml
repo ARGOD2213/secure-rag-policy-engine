@@ -135,6 +135,9 @@ app:
     max-entries: 1000
   ingestion:
     chunk-size-tokens: 350
+    # Repeat the last N words of the previous chunk at the start of the next one (0 = off).
+    # Chunking settings apply to new uploads only: re-ingest existing documents after changing them.
+    chunk-overlap-words: ${CHUNK_OVERLAP_WORDS:40}
   seed:
     enabled: ${SEED_ENABLED:true}
 

@@ -308,6 +308,8 @@ Token counting (`AnswerService.tokensUsed()`): the provider's reported usage (pr
 `ChatResponse` metadata) when present, otherwise an estimate of 4 characters per token. Cached answers, blocked
 questions and "not found" without a model call cost nothing; a cached answer is still served when the budget is used up.
 
+A call whose reply could not be parsed is charged an estimate from the prompt size, because the provider still billed it.
+
 Limits: soft cap (the call that crosses the limit is allowed), per instance and in memory, eval runs are not charged,
 no per-role budgets, no max-output-tokens setting per request.
 
@@ -384,7 +386,7 @@ repo.
 - **Logs** (SLF4J): blocked questions and redacted sources (WARN), dropped citations (INFO), access-filter bypass (ERROR),
   model failures (ERROR), ingestion summaries (INFO).
 - **Response fields:** `grounded`, `confidence`, `retrievedChunks`, `warnings` explain each answer to the client.
-- **Actuator:** `/actuator/health` (liveness/readiness), `/actuator/info`, `/actuator/metrics`. Spring AI's chat,
+- **Actuator:** `/actuator/health` (liveness/readiness) and `/actuator/info` are public; `/actuator/metrics` is ADMIN only. Spring AI's chat,
   embedding and vector-store observation auto-configuration is on the classpath, so those calls are recorded by
   Micrometer (not separately asserted in tests).
 - **Eval report** as a CI artifact.

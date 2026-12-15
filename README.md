@@ -193,7 +193,7 @@ All error bodies are RFC 9457 problem details (`application/problem+json`). Demo
 | POST | `/api/documents/text` | ADMIN |
 | DELETE | `/api/documents/{id}` | ADMIN |
 | POST | `/api/eval/run` | ADMIN |
-| GET | `/actuator/health`, `/actuator/info` | anyone; `/actuator/metrics` needs any valid token |
+| GET | `/actuator/health`, `/actuator/info` | anyone (`/actuator/metrics` and other actuator endpoints: ADMIN) |
 
 ### 5.1 `POST /api/auth/token` – log in
 
@@ -394,8 +394,8 @@ for each case `AccessPolicy.visibleAudiences(case.roles)` -> `AnswerService.answ
 
 ### 5.9 Actuator and API docs
 
-`/actuator/health` (with liveness/readiness probes) and `/actuator/info` are public; `/actuator/metrics` requires a
-valid token. Swagger UI: `/swagger-ui.html`, OpenAPI JSON: `/v3/api-docs` (public).
+`/actuator/health` (with liveness/readiness probes) and `/actuator/info` are public; `/actuator/metrics` and any other
+actuator endpoint require the ADMIN role (`PolicyRagIT.metricsEndpointIsAdminOnlyButHealthIsPublic`). Swagger UI: `/swagger-ui.html`, OpenAPI JSON: `/v3/api-docs` (public).
 
 ---
 
@@ -406,7 +406,8 @@ valid token. Swagger UI: `/swagger-ui.html`, OpenAPI JSON: `/v3/api-docs` (publi
    refresh, logout, health/info and API docs.
 2. The resource server decodes the Bearer token with `SecurityConfig.jwtDecoder()`: HS256 signature, `exp`/`nbf`
    (60 s skew), issuer, and `token_use=access`. The `roles` claim becomes `ROLE_*` authorities.
-3. Endpoint rules: `@PreAuthorize("hasRole('ADMIN')")` on ingest, delete and eval.
+3. Endpoint rules: `@PreAuthorize("hasRole('ADMIN')")` on ingest, delete and eval; `/actuator/**` (except health and
+   info) is ADMIN only in `SecurityConfig.apiSecurity()`.
 4. Data rules: `AccessPolicy` (audiences) in every SQL query that reads documents or chunks.
 5. **401 vs 403** (`ProblemDetailsSecurityHandler`): 401 = "we don't know who you are" (no token, bad signature,
    expired, wrong issuer, refresh token used as access token); 403 = "we know you, but your role is not allowed".
@@ -496,7 +497,7 @@ mvn verify     # unit + slice tests, Testcontainers integration tests, eval set,
 ```
 Docker must be running. No API keys needed: tests use offline stand-in models (`ExtractiveChatModel`,
 `HashingEmbeddingModel`, see [RAG guide section 19](docs/RAG-GUIDE.md#19-how-the-models-were-tested)).
-Current result: 101 unit/slice tests + 19 integration tests, 0 failures.
+Current result: 102 unit/slice tests + 20 integration tests, 0 failures.
 
 | Claim | Proved by |
 |---|---|
@@ -515,6 +516,7 @@ Current result: 101 unit/slice tests + 19 integration tests, 0 failures.
 | 401 vs 403, refresh-as-access rejected, audiences from token not body | `ApiSecurityWebMvcTest` |
 | Refresh rotation, replay rejected, logout, concurrent replay has one winner | `ApiSecurityWebMvcTest.refreshRotatesTokensAndRejectsReplay`, `ApiSecurityWebMvcTest.logoutRevokesTheRefreshToken`, `RefreshTokenStoreTest` |
 | Concurrent identical uploads store one document | `PolicyRagIT.concurrentUploadsOfTheSameFileStoreItOnce` |
+| Metrics are ADMIN only, health is public | `PolicyRagIT.metricsEndpointIsAdminOnlyButHealthIsPublic` |
 | Only ADMIN can ingest / run eval | `ApiSecurityWebMvcTest.employeeCannotIngestDeleteOrRunEval`, `PolicyRagIT.onlyAdminsCanIngestAndIngestedDocsAreSearchableByTheirAudience` |
 | Eval set passes with 0 access violations | `PolicyRagIT.evaluationSetPassesWithZeroAccessViolations` (writes `target/eval-report.json`) |
 
@@ -529,7 +531,8 @@ the JaCoCo report.
   live in memory: per instance and lost on restart. With N instances the effective limits are N times higher.
   Multi-instance design: Redis (`INCR`/`EXPIRE`, `SET NX EX`, cache keys with a corpus version).
 - **Token budget is a soft cap.** The cost of a call is known only after it, so the call that crosses the limit is
-  allowed. Tokens of a call whose output could not be parsed are not counted. Eval runs are not charged.
+  allowed. A call whose output could not be parsed is charged an estimate from the prompt size (the provider's
+  numbers are lost with the reply). Eval runs are not charged.
 - **No re-ranking model** (cross-encoder / LLM re-ranker). Ordering is RRF over vector + keyword ranks.
 - **No chunk overlap**, no heading-aware splitting; one audience per document (no per-user ACLs).
 - **Pattern-based injection detection** will miss some paraphrases and other languages; the architectural layers

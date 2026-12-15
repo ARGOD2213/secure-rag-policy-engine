@@ -2,6 +2,7 @@ package io.github.argod2213.policyrag.security;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.nimbusds.jose.jwk.source.ImmutableSecret;
+import io.github.argod2213.policyrag.access.AccessPolicy;
 import io.github.argod2213.policyrag.config.AppProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -57,6 +58,8 @@ public class SecurityConfig {
                         .requestMatchers(HttpMethod.POST, "/api/auth/token", "/api/auth/refresh", "/api/auth/logout")
                         .permitAll()
                         .requestMatchers("/actuator/health/**", "/actuator/info").permitAll()
+                        // Metrics reveal usage patterns and internals: admins only.
+                        .requestMatchers("/actuator/**").hasRole(AccessPolicy.ADMIN_ROLE)
                         .requestMatchers("/v3/api-docs/**", "/swagger-ui/**", "/swagger-ui.html").permitAll()
                         .anyRequest().authenticated())
                 .oauth2ResourceServer(rs -> rs

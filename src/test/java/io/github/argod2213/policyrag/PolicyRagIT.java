@@ -96,6 +96,14 @@ class PolicyRagIT {
     }
 
     @Test
+    void metricsEndpointIsAdminOnlyButHealthIsPublic() throws Exception {
+        mvc.perform(get("/actuator/health")).andExpect(status().isOk());
+        mvc.perform(get("/actuator/metrics")).andExpect(status().isUnauthorized());
+        mvc.perform(get("/actuator/metrics").header("Authorization", bearer("alice"))).andExpect(status().isForbidden());
+        mvc.perform(get("/actuator/metrics").header("Authorization", bearer("admin"))).andExpect(status().isOk());
+    }
+
+    @Test
     void issuedTokenCarriesRoles() throws Exception {
         String body = mvc.perform(post("/api/auth/token").contentType(MediaType.APPLICATION_JSON)
                         .content("{\"username\":\"hana\",\"password\":\"password\"}"))

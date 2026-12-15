@@ -127,9 +127,11 @@ public class AnswerService {
         List<RetrievedChunk> safeChunks = sanitizeChunks(chunks, warnings);
 
         // Step 5: model call with structured output.
+        String systemPrompt = prompts.systemPrompt();
+        String userPrompt = prompts.userPrompt(guard.sanitizeQuestion(question), safeChunks);
         ModelReply reply;
         try {
-            reply = callModel(question, safeChunks);
+            reply = callModel(systemPrompt, userPrompt);
         } catch (RuntimeException e) {
             if (!isUnparseableOutput(e)) {
                 // Provider down, timeout or quota. Answering "not found" would be a wrong answer,
@@ -139,7 +141,10 @@ public class AnswerService {
             // The model answered, but not in the required JSON shape: fail closed.
             log.warn("Model output did not match the answer schema: {}", e.getMessage());
             warnings.add("model output did not match the answer schema");
-            return new Result(AnswerResponse.notFound(question, chunks.size(), warnings), chunks, 0);
+            // The provider still billed this call, but the usage numbers were lost with the reply,
+            // so charge an estimate based on the prompt size.
+            long estimatedTokens = tokensUsed(null, systemPrompt, userPrompt, null);
+            return new Result(AnswerResponse.notFound(question, chunks.size(), warnings), chunks, estimatedTokens);
         }
         LlmAnswer llmAnswer = reply.answer();
 
@@ -179,9 +184,7 @@ public class AnswerService {
      * {@code responseEntity(...)} adds a JSON schema to the prompt, converts the reply with Jackson
      * and also gives back the raw {@link ChatResponse}, which carries the token usage.
      */
-    private ModelReply callModel(String question, List<RetrievedChunk> safeChunks) {
-        String systemPrompt = prompts.systemPrompt();
-        String userPrompt = prompts.userPrompt(guard.sanitizeQuestion(question), safeChunks);
+    private ModelReply callModel(String systemPrompt, String userPrompt) {
         ResponseEntity<ChatResponse, LlmAnswer> response = chatClient.prompt()
                 .system(systemPrompt)
                 .user(userPrompt)

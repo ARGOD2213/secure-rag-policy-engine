@@ -80,6 +80,22 @@ class AnswerServiceTokenBudgetTest {
     }
 
     @Test
+    void callWhoseOutputCouldNotBeParsedIsStillCharged() {
+        DailyTokenBudget budget = budget(1_000_000);
+        when(retrieval.retrieve(anyString(), any(), any())).thenReturn(List.of(new RetrievedChunk("S1", "d1",
+                "Remote Work Policy", Audience.EMPLOYEE, 0, "Employees may work remotely up to 3 days per week.", 0.9)));
+        AppProperties props = TestProperties.defaults();
+        AnswerService service = new AnswerService(retrieval, new PromptFactory(), new PromptInjectionGuard(props),
+                ChatClient.builder(prompt -> new ChatResponse(List.of(new Generation(new AssistantMessage("not json"))))),
+                new AnswerCache(props), budget, props);
+
+        AnswerResponse response = service.answer(QUESTION, null, EMPLOYEE, "alice");
+
+        assertThat(response.grounded()).isFalse();
+        assertThat(budget.usedToday("alice")).isPositive();
+    }
+
+    @Test
     void providerReportedUsageIsPreferredOverTheEstimate() {
         ChatResponse withUsage = ChatResponse.builder()
                 .generations(List.of(new Generation(new AssistantMessage("{}"))))

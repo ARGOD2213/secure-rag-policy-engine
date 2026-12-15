@@ -37,6 +37,7 @@ jobs:
             target/surefire-reports/
             target/failsafe-reports/
             target/eval-report.json
+            target/site/jacoco/
           if-no-files-found: ignore
       - name: Build Docker image
         run: docker build -t secure-rag-policy-engine:${{ github.sha }} .

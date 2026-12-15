@@ -447,6 +447,7 @@ same citations, same limits. There is no second retrieval path.
 | Tools | `mcp/PolicyDocsMcpTools.java` (`@Tool` methods), registered in `mcp/McpToolsConfig.java` |
 | Config | `spring.ai.mcp.server.*` in `application.yml` (`protocol: STATELESS`, `type: SYNC`) |
 | Security | `SecurityConfig.apiSecurity()`: `/mcp` needs a valid Bearer access token, like every API endpoint |
+| Startup wiring | `PolicyDocsMcpTools` gets `AnswerService` through an `ObjectProvider`. Spring AI gives every tool bean to the chat model, and `AnswerService` needs the chat model, so a direct constructor parameter is a loop and the app fails to start ("currently in creation") |
 
 ### Flow
 
@@ -557,6 +558,7 @@ Not rate limited, like the REST list endpoint.
 | `list_documents` is filtered by role; `tools/list` shows both tools | `PolicyMcpIT.listDocumentsShowsOnlyWhatTheCallerMayRead`, `PolicyMcpIT.toolListShowsBothTools` |
 | Bad input is a tool error | `PolicyMcpIT.blankQuestionComesBackAsToolError`, `PolicyDocsMcpToolsTest.rejectsBlankOrTooLongQuestions` |
 | Roles from the token, user charged, rate limit before any work, fail closed without a user | `PolicyDocsMcpToolsTest` |
+| The app starts with the real OpenAI beans (no circular dependency), even when the model provider is unreachable | `ProductionWiringIT` |
 
 ### Limits
 

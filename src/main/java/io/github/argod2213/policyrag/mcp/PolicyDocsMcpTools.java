@@ -9,6 +9,7 @@ import io.github.argod2213.policyrag.security.CurrentUser;
 import io.github.argod2213.policyrag.web.RateLimiter;
 import org.springframework.ai.tool.annotation.Tool;
 import org.springframework.ai.tool.annotation.ToolParam;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.security.authentication.AnonymousAuthenticationToken;
 import org.springframework.security.authentication.AuthenticationCredentialsNotFoundException;
 import org.springframework.security.core.Authentication;
@@ -34,12 +35,21 @@ public class PolicyDocsMcpTools {
 
     static final int MAX_QUESTION_LENGTH = 2000;
 
-    private final AnswerService answers;
+    /*
+     * Why ObjectProvider and not AnswerService directly:
+     * Spring AI hands every tool bean (this class) to the chat model's tool resolver, and
+     * AnswerService needs that chat model. So AnswerService -> chat model -> tool resolver ->
+     * this class -> AnswerService would be a loop, and Spring cannot finish creating either
+     * bean ("currently in creation"). With ObjectProvider this class only holds a handle and
+     * asks for AnswerService the first time a tool is called, after startup has finished.
+     * ProductionWiringIT starts the app with the real OpenAI beans to prove the loop is gone.
+     */
+    private final ObjectProvider<AnswerService> answers;
     private final PolicyDocumentRepository documents;
     private final CurrentUser currentUser;
     private final RateLimiter rateLimiter;
 
-    public PolicyDocsMcpTools(AnswerService answers, PolicyDocumentRepository documents,
+    public PolicyDocsMcpTools(ObjectProvider<AnswerService> answers, PolicyDocumentRepository documents,
                               CurrentUser currentUser, RateLimiter rateLimiter) {
         this.answers = answers;
         this.documents = documents;
@@ -67,7 +77,7 @@ public class PolicyDocsMcpTools {
         // Audiences come from the verified token's roles, never from the tool arguments.
         Set<Audience> visible = currentUser.visibleAudiences(auth);
         // AnswerService applies the daily token budget, the answer cache and citation checks.
-        return answers.answer(question, null, visible, userName);
+        return answers.getObject().answer(question, null, visible, userName);
     }
 
     @Tool(name = "list_documents", description = """

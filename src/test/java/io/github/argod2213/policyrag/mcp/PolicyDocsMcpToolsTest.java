@@ -5,6 +5,7 @@ import io.github.argod2213.policyrag.access.Audience;
 import io.github.argod2213.policyrag.document.PolicyDocument;
 import io.github.argod2213.policyrag.document.PolicyDocumentRepository;
 import io.github.argod2213.policyrag.rag.AnswerService;
+import org.springframework.beans.factory.support.StaticListableBeanFactory;
 import io.github.argod2213.policyrag.security.CurrentUser;
 import io.github.argod2213.policyrag.web.RateLimitExceededException;
 import io.github.argod2213.policyrag.web.RateLimiter;
@@ -37,7 +38,12 @@ class PolicyDocsMcpToolsTest {
     private final PolicyDocumentRepository documents = mock(PolicyDocumentRepository.class);
     private final RateLimiter rateLimiter = mock(RateLimiter.class);
     private final PolicyDocsMcpTools tools =
-            new PolicyDocsMcpTools(answers, documents, new CurrentUser(new AccessPolicy()), rateLimiter);
+            new PolicyDocsMcpTools(providerOf(answers), documents, new CurrentUser(new AccessPolicy()), rateLimiter);
+
+    /** The real class asks for AnswerService through an ObjectProvider (see its comment); give it the mock. */
+    private static org.springframework.beans.factory.ObjectProvider<AnswerService> providerOf(AnswerService service) {
+        return new StaticListableBeanFactory(java.util.Map.of("answerService", service)).getBeanProvider(AnswerService.class);
+    }
 
     @BeforeEach
     void signInAsEmployee() {

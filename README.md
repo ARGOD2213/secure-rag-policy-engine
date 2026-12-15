@@ -854,6 +854,32 @@ the JaCoCo report.
   (`FaithfulnessCheck`: word overlap between each sentence and its cited chunks). No LLM-as-judge; a sentence that
   reuses the source's words with the opposite meaning still passes. It flags, it does not block.
 
+## Algorithms used
+
+Every row names the real class and method that runs it (grep the name to jump there).
+
+| Algorithm / technique | Where (class.method) | Why this one | Alternatives, best to worst for this case | Complexity |
+|---|---|---|---|---|
+| Vector similarity search: cosine distance on an HNSW index (pgvector) | `RetrievalService.retrieve` -> `VectorStore.similaritySearch`; index type set in `application.yml` (`index-type: HNSW`) | Approximate nearest neighbour, fast at query time, good recall without tuning lists | IVFFlat (needs training, lower recall on small corpora) > exact scan (fine for tiny data, O(n) per query) > keyword-only (misses synonyms) | Query ~O(log n); build O(n log n); memory O(n x dim) |
+| Full-text keyword search: `to_tsvector` + `plainto_tsquery` ranked by `ts_rank_cd`, GIN index | `KeywordSearch.search`, index created in `KeywordSearch.ensureIndex` | Catches exact terms (policy codes, names) that embeddings blur | Postgres FTS (no extra system) > Elasticsearch/OpenSearch BM25 (better ranking, one more service to run) > `LIKE '%x%'` (no index, no ranking) | GIN lookup ~O(log n + matches) |
+| Reciprocal Rank Fusion (RRF), score = sum of 1/(k + rank) | `HybridRanker.fuse` / `HybridRanker.addRankScores` | Merges vector and keyword lists without normalising two different score scales | RRF > weighted score sum (needs per-scale normalisation) > take the union and keep vector order (keyword hits lost) | O((a + b) log(a + b)) for the sort |
+| Second-pass lexical re-ranking (term overlap blended with first-pass rank) | `Reranker.rerank` | Cheap, no extra model, deterministic in tests | Lexical rerank > cross-encoder model (better, needs a model and latency) > LLM rerank (slowest, costs tokens) | O(c x t) for c candidates, t terms, then O(c log c) sort |
+| Fixed-size chunking with word overlap | `DocumentIngestionService.chunk`, `DocumentIngestionService.addOverlap` | Overlap keeps a sentence that crosses a chunk border findable | Token chunks + overlap > sentence/paragraph splitting (uneven sizes) > whole document (too big for the prompt) | O(n) in document length |
+| SHA-256 content hash for duplicate detection + unique constraint | `DocumentIngestionService.sha256`, `PolicyDocumentRepository.findBySha256`, `DuplicateKeyException` catch in `DocumentIngestionService.ingest` | Same bytes give the same hash; the DB unique key closes the race between two uploads | Hash + unique index > hash check only (race) > compare full text (slow, O(n) per pair) | O(n) to hash; O(log n) index lookup |
+| Pessimistic row lock (`SELECT ... FOR UPDATE`) | `PolicyDocumentRepository.findByIdForUpdate` used in `DocumentIngestionService.replace` | Two replaces of the same document run one after the other, no lost update | Pessimistic lock (rare writes, simple) > optimistic `@Version` (needs retry on conflict) > no lock (last writer wins, mixed chunks) | O(1) per row, waits under contention |
+| Token bucket rate limit, continuous refill, per user | `RateLimiter.acquire`, inner `Bucket.tryTake` | Allows short bursts, smooth average; returns exact `Retry-After` | Token bucket > sliding window log (exact, more memory per user) > fixed window counter (burst at the window edge) | O(1) per request; O(users) memory |
+| Daily token budget (fixed window per calendar day) | `DailyTokenBudget.checkHasBudget`, `DailyTokenBudget.record` | Model cost is per day, so a day window matches the budget | Day counter > sliding 24h window (more state) > no budget (unbounded cost) | O(1) |
+| Login lockout after N failures (fixed lock duration) | `LoginThrottle.checkNotLocked`, `LoginThrottle.recordFailure`, `LoginThrottle.recordSuccess` | Stops password guessing with no extra infrastructure | Lock per username > exponential backoff per attempt (more complex) > CAPTCHA (needs UI) | O(1) |
+| LRU cache with TTL and generation counter (`LinkedHashMap` in access order) | `AnswerCache.get`, `AnswerCache.evictLeastRecentlyUsedIfFull`, `AnswerCache.onCorpusChanged` | Repeat questions skip the model; generation counter stops a stale answer being stored after a corpus change | In-process LRU > Caffeine (W-TinyLFU, better hit rate, extra library) > Redis (shared across instances, network hop) | O(1) get/put |
+| Cache key = normalised question + sorted audience set + topK | `AnswerCache` key building (`TreeSet` of audiences) | Users with different roles never share an answer | Sorted-set key > raw question key (would leak across roles) | O(a log a) for a audiences |
+| Atomic first-insert for per-user state | `ConcurrentHashMap.computeIfAbsent` in `RateLimiter.acquire` and `DailyTokenBudget.record` | Two first requests from one user share one bucket, no lost counter | `computeIfAbsent` > `synchronized` on the whole map (one global lock) > plain `HashMap` (corrupts under threads) | O(1) |
+| Refresh-token rotation with one-time `jti` (reuse detection) | `RefreshTokenStore.consume` (`putIfAbsent`), `TokenService.refresh` | `putIfAbsent` is one atomic step, so a replayed refresh token is refused | In-memory set > DB table with unique `jti` (survives restart, shared) > no rotation (stolen token works until expiry) | O(1) |
+| HMAC-SHA256 signed JWT (HS256) | `SecurityConfig.jwtSigningKey` (`HmacSHA256`), `TokenService.issue` | One service signs and verifies, so a shared secret is enough | HS256 for one service > RS256/ES256 (needed when other services verify) > opaque session ids (needs a session store) | O(token size) |
+| Password hashing via delegating encoder (BCrypt by default) | `SecurityConfig.passwordEncoder` (`PasswordEncoderFactories.createDelegatingPasswordEncoder`) | Slow salted hash; the `{bcrypt}` prefix allows a later switch | BCrypt > Argon2 (stronger, memory-hard, more tuning) > SHA-256 (too fast for passwords) | ~2^cost work per check |
+| Random ids: UUID v4 | `TokenService` `jti` (`UUID.randomUUID`), document ids (`UUID`) | No coordination between instances | UUID v4 > UUID v7 / ULID (time-ordered, better index locality) > DB sequence (central, guessable) | O(1) |
+
+Concepts explained in depth: ARGOD2213/system-design (private), docs/03-rate-limiting.md, docs/06-caching.md, docs/12-concurrency-and-locking.md, docs/13-idempotency.md, docs/17-unique-ids.md, docs/18-search-and-ranking.md
+
 ## License
 
 MIT

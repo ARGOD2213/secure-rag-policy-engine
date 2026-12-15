@@ -60,7 +60,8 @@ app:
   security:
     jwt-secret: ${JWT_SECRET:change-me-in-production-this-is-only-a-local-dev-secret}
     issuer: secure-rag-policy-engine
-    token-ttl: 1h
+    token-ttl: ${JWT_ACCESS_TTL:15m}
+    refresh-token-ttl: ${JWT_REFRESH_TTL:8h}
     # Demo users for local development only. Override or disable in real deployments.
     users:
       - username: alice

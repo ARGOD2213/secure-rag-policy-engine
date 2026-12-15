@@ -16,6 +16,9 @@ import io.github.argod2213.policyrag.rag.RetrievedChunk;
 import io.github.argod2213.policyrag.support.ExtractiveChatModel;
 import io.github.argod2213.policyrag.support.TestInfrastructure;
 import org.junit.jupiter.api.Test;
+import org.springframework.ai.document.Document;
+import org.springframework.ai.vectorstore.SearchRequest;
+import org.springframework.ai.vectorstore.VectorStore;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -74,6 +77,8 @@ class PolicyRagIT {
     DocumentIngestionService ingestionService;
     @Autowired
     JdbcClient jdbc;
+    @Autowired
+    VectorStore vectorStore;
 
     // ---- authentication ----------------------------------------------------------------------
 
@@ -135,6 +140,24 @@ class PolicyRagIT {
                         .allSatisfy(ch -> assertThat(visible).contains(ch.audience()));
             }
         }
+    }
+
+    @Test
+    void vectorHalfAppliesTheAudienceFilterInsideThePgvectorQuery() {
+        // Calls the vector store directly, so AccessPolicy.canSee() (the Java re-check) is NOT involved:
+        // only the filter expression that PgVectorStore turns into SQL can keep HR chunks out here.
+        String question = "salary band L3 Senior Engineer compensation";
+        SearchRequest.Builder request = SearchRequest.builder().query(question).topK(50).similarityThresholdAll();
+
+        List<Document> unfiltered = vectorStore.similaritySearch(request.build());
+        assertThat(unfiltered).as("sanity check: without a filter HR chunks are found")
+                .anySatisfy(d -> assertThat(d.getMetadata().get(AccessPolicy.AUDIENCE_KEY)).isEqualTo("HR"));
+
+        Set<Audience> employee = accessPolicy.visibleAudiences(List.of("EMPLOYEE"));
+        List<Document> filtered = vectorStore.similaritySearch(
+                request.filterExpression(accessPolicy.filterFor(employee)).build());
+        assertThat(filtered).isNotEmpty().allSatisfy(d -> assertThat(employee)
+                .contains(Audience.valueOf(String.valueOf(d.getMetadata().get(AccessPolicy.AUDIENCE_KEY)))));
     }
 
     @Test

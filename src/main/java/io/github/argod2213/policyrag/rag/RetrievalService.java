@@ -58,7 +58,8 @@ public class RetrievalService {
                 .query(question)
                 .topK(candidates)
                 .similarityThreshold(config.similarityThreshold())
-                // Becomes "WHERE metadata->>'audience' IN (...)" inside the pgvector SQL query.
+                // PgVectorStore adds this to the WHERE clause of its SQL query as a JSON-path condition,
+                // e.g. metadata::jsonb @@ '$.audience == "PUBLIC" || $.audience == "EMPLOYEE"'.
                 .filterExpression(accessPolicy.filterFor(visible))
                 .build();
         List<Document> hits = vectorStore.similaritySearch(vectorRequest);

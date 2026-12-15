@@ -21,7 +21,7 @@ with **verified citations**. If nothing relevant is visible, it says "not found"
 | Area | Technology |
 |---|---|
 | Language / framework | Java 21, Spring Boot 3.5 (web, validation, security, actuator, JDBC) |
-| AI | Spring AI 1.1: `ChatClient`, `VectorStore` (pgvector), `TokenTextSplitter`, Tika reader; OpenAI or Ollama |
+| AI | Spring AI 1.1: `ChatClient`, `VectorStore` (pgvector), `TokenTextSplitter`, Tika reader; OpenAI or Ollama; MCP server (`@Tool` tools at `/mcp`) |
 | Database | PostgreSQL 16 + pgvector (HNSW index, cosine distance) + PostgreSQL full-text search; Flyway |
 | Security | Spring Security OAuth2 resource server, HS256 JWT access + refresh tokens, method security |
 | Testing | JUnit 5, Mockito, AssertJ, `@WebMvcTest`, Testcontainers (`pgvector/pgvector:pg16`), JaCoCo (85% gate) |
@@ -50,6 +50,10 @@ flowchart LR
     DC --> ING["DocumentIngestionService<br/>Tika -> chunk -> embed"]
     ING --> DB
     ING -. "CorpusChangedEvent<br/>after commit" .-> CACHE
+    AI[AI assistant<br/>MCP client] -- "Bearer JWT<br/>POST /mcp" --> MCP[PolicyDocsMcpTools<br/>ask_policy, list_documents]
+    MCP --> RL
+    MCP --> CU
+    MCP --> AS
 ```
 
 **Components, one paragraph each**
@@ -73,6 +77,9 @@ flowchart LR
 - **`document/`** – Ingestion (`DocumentIngestionService`): extract text with Tika, normalize, chunk, embed and
   store; duplicate protection through a unique SHA-256 hash; delete. `SeedDataLoader` loads 9 sample policies on
   first start.
+- **`mcp/`** – `PolicyDocsMcpTools` exposes `ask_policy` and `list_documents` to AI assistants over MCP
+  (`POST /mcp`, Spring AI MCP server). The tools call the same `RateLimiter`, `CurrentUser` and `AnswerService` as
+  `/api/ask`, behind the same JWT security (section 6).
 - **`eval/`** – `EvalService` runs 16 labelled questions through the real pipeline and reports retrieval hit
   rate, citation accuracy, keyword coverage, abstention accuracy and access violations.
 - **PostgreSQL** – One database holds both the document catalogue (`policy_document`) and the chunks with their
@@ -102,6 +109,9 @@ src/main/java/io/github/argod2213/policyrag
 │   ├── EvalController.java            POST /api/eval/run (ADMIN)
 │   ├── EvalService.java               runs eval-set.json, computes the metrics
 │   └── EvalCase.java, EvalReport.java one labelled case; the report
+├── mcp/
+│   ├── PolicyDocsMcpTools.java        MCP tools ask_policy / list_documents (reuse AnswerService, AccessPolicy)
+│   └── McpToolsConfig.java            registers the @Tool methods with the Spring AI MCP server
 ├── rag/
 │   ├── AskController.java             POST /api/ask
 │   ├── AnswerService.java             the answer pipeline (7 steps) + citation verification
@@ -133,7 +143,7 @@ src/main/resources
 ├── db/migration/V1__policy_document.sql   Flyway: pgvector extension + policy_document table
 ├── seed/                              9 sample policies of a fictional company (front matter: title, audience)
 └── eval/eval-set.json                 16 labelled evaluation questions
-src/test/java/...                      unit, @WebMvcTest slice and Testcontainers integration tests (section 7)
+src/test/java/...                      unit, @WebMvcTest slice and Testcontainers integration tests (section 8)
 infra/aws/                             Terraform (VPC, ALB, ECS Fargate, RDS pgvector, Secrets Manager, ECR, OIDC)
 ```
 
@@ -195,6 +205,7 @@ an unexpected error (e.g. database down) is a plain 500 from Spring Boot's defau
 | POST | `/api/documents/text` | ADMIN |
 | DELETE | `/api/documents/{id}` | ADMIN |
 | POST | `/api/eval/run` | ADMIN |
+| POST | `/mcp` (MCP tools `ask_policy`, `list_documents`) | any authenticated user (section 6) |
 | GET | `/actuator/health`, `/actuator/info` | anyone (`/actuator/metrics` and other actuator endpoints: ADMIN) |
 
 ### 5.1 `POST /api/auth/token` – log in
@@ -319,7 +330,7 @@ Response:
 - *Failure handling:* model down / timeout / quota -> Spring AI retries (3 attempts, up to 4 s backoff), then
   `ModelUnavailableException` -> **503 + `Retry-After: 10`**, nothing cached. Model returns non-JSON -> fail closed as
   "not found" with a warning. Database down -> the SQL call throws -> 500 (no special handling).
-- *Caching:* see step 4; cleared after every ingest/delete commit (section 6).
+- *Caching:* see step 4; cleared after every ingest/delete commit (section 7).
 - *Security:* 401 without a valid token; restricted chunks never leave the database; even a hijacked model cannot
   cite a document that was not retrieved for this caller.
 
@@ -407,11 +418,146 @@ actuator endpoint require the ADMIN role (`PolicyRagIT.metricsEndpointIsAdminOnl
 
 ---
 
-## 6. Cross-cutting concerns
+## 6. Using PolicyDocs from an AI assistant (MCP)
+
+**MCP (Model Context Protocol)** is an open standard that lets an AI assistant (a chat app, an IDE agent or another
+service) discover and call "tools" on a server. PolicyDocs is an MCP server: an assistant can call `ask_policy`
+and `list_documents`, and gets **exactly the same answers the signed-in user would get from `/api/ask`**: same roles,
+same citations, same limits. There is no second retrieval path.
+
+| Piece | Where |
+|---|---|
+| Dependency | `org.springframework.ai:spring-ai-starter-mcp-server-webmvc` (version from the Spring AI BOM, 1.1.x) |
+| Endpoint | `POST /mcp` (JSON-RPC 2.0, MCP "stateless streamable HTTP" transport) |
+| Tools | `mcp/PolicyDocsMcpTools.java` (`@Tool` methods), registered in `mcp/McpToolsConfig.java` |
+| Config | `spring.ai.mcp.server.*` in `application.yml` (`protocol: STATELESS`, `type: SYNC`) |
+| Security | `SecurityConfig.apiSecurity()`: `/mcp` needs a valid Bearer access token, like every API endpoint |
+
+### Flow
+
+```mermaid
+sequenceDiagram
+    participant A as AI assistant (MCP client)
+    participant F as Spring Security JWT filter
+    participant M as Spring AI MCP server (POST /mcp)
+    participant T as PolicyDocsMcpTools
+    participant S as RateLimiter / CurrentUser / AnswerService
+    A->>F: POST /mcp  tools/call ask_policy  (Authorization: Bearer JWT)
+    F-->>A: 401 problem detail if the token is missing, invalid or expired
+    F->>M: token OK, Authentication stored for this request
+    M->>T: askPolicy(question)  (same request thread)
+    T->>S: RateLimiter.acquire(user)
+    T->>S: CurrentUser.visibleAudiences(auth)  (roles from the token)
+    T->>S: AnswerService.answer(question, null, audiences, user)
+    S-->>T: AnswerResponse (answer, grounded, verified citations)
+    T-->>M: result object
+    M-->>A: JSON-RPC result, content[0].text = AnswerResponse as JSON
+```
+
+### Tools
+
+**`ask_policy(question)`** – the MCP version of `POST /api/ask`.
+
+**Flow:** `PolicyDocsMcpTools.askPolicy()` -> `requireCaller()` -> `RateLimiter.acquire()` ->
+`CurrentUser.visibleAudiences()` -> `AnswerService.answer()` (then the same steps 4-13 as section 5.4).
+1. Validate: `question` must not be blank and at most 2000 characters (the same limits as `AskRequest`).
+2. `requireCaller()` reads the `Authentication` the JWT filter put in `SecurityContextHolder`. If there is none it
+   throws: the tool never runs as an unknown user (fail closed).
+3. `RateLimiter.acquire(user)` – the **same per-user bucket** as `/api/ask`, so REST and MCP together get one limit.
+4. Audiences come from the token's roles, never from tool arguments (an assistant cannot ask for "HR" access).
+5. `AnswerService.answer(...)` with the user name: answer cache, daily token budget, injection guard, audience-filtered
+   retrieval, model call, citation verification. All unchanged.
+
+Result (the tool returns `AnswerResponse`; MCP sends it as JSON text):
+```json
+{ "question": "How many days per week can I work remotely?",
+  "answer": "... up to 3 days per week [S1].", "grounded": true, "confidence": "HIGH",
+  "citations": [ { "sourceId": "S1", "documentId": "6f0c...", "title": "Remote Work Policy",
+                   "chunkIndex": 0, "score": 0.71, "snippet": "..." } ],
+  "retrievedChunks": 3, "warnings": [] }
+```
+
+**`list_documents()`** – the MCP version of `GET /api/documents`, returning only `id`, `title`, `audience`
+(`PolicyDocsMcpTools.DocumentSummary`). **Flow:** `PolicyDocsMcpTools.listDocuments()` -> `requireCaller()` ->
+`CurrentUser.visibleAudiences()` -> `PolicyDocumentRepository.findByAudienceIn()` (SQL `WHERE audience IN (...)`).
+Not rate limited, like the REST list endpoint.
+
+### How to connect a client
+
+1. Get an access token (15 minutes by default):
+   ```bash
+   TOKEN=$(curl -s -X POST localhost:8080/api/auth/token -H 'Content-Type: application/json' \
+     -d '{"username":"alice","password":"password"}' | jq -r .accessToken)
+   ```
+2. Point the MCP client at the server URL with that token as a header. Many MCP clients accept a config like this (the exact keys depend on the client):
+   ```json
+   { "mcpServers": { "policydocs": {
+       "type": "http",
+       "url": "http://localhost:8080/mcp",
+       "headers": { "Authorization": "Bearer <access token>" } } } }
+   ```
+3. Or try it without a client (this is what the integration test sends):
+   ```bash
+   curl -s -X POST localhost:8080/mcp -H "Authorization: Bearer $TOKEN" \
+     -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+     -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ask_policy","arguments":{"question":"How many days per week can I work remotely?"}}}' | jq
+   ```
+   Use `"method":"tools/list"` to see both tools and their input schema.
+
+### Security model
+
+- **Who you are:** the MCP endpoint sits behind the same `SecurityFilterChain` as the REST API. No token, a bad
+  signature, an expired token or a refresh token used as an access token -> **401** before the MCP server runs.
+- **What you see:** the assistant acts **as the user whose token it sends**. `ask_policy` and `list_documents` call the
+  same `CurrentUser` -> `AccessPolicy` code as the REST endpoints, so the audience filter runs inside SQL and HR-only
+  chunks never reach the model or the assistant for an EMPLOYEE token.
+- **Why stateless:** `protocol: STATELESS` means every MCP message is a separate `POST /mcp` with its own token.
+  There is no MCP session that could outlive or swap the user, and any instance can serve any call.
+- **Why the tool can read the user:** on servlet transports Spring AI runs sync tools on the request thread
+  (`immediateExecution`), so `SecurityContextHolder` still holds the caller. `requireCaller()` refuses if it is ever
+  empty, instead of silently answering with default roles.
+- **Limits:** same `RateLimiter` bucket and `DailyTokenBudget` as `/api/ask`. Assistants can call tools in loops, so
+  this matters more here than for a human.
+- **Citations:** the result carries only citations verified by `AnswerService.verify()` (ids that were retrieved for
+  this caller); an assistant cannot be handed a citation to a document the user may not read.
+
+### Failure handling
+
+| What happens | What the assistant gets |
+|---|---|
+| Missing / invalid / expired token | HTTP 401 problem detail (no JSON-RPC body) |
+| Blank or too long question | JSON-RPC result with `isError: true` and the message |
+| Rate limit or daily token budget exceeded | `isError: true` with the 429 exception message (not an HTTP 429) |
+| Model down / timeout | `isError: true` (`ModelUnavailableException`); nothing cached |
+| Nothing relevant visible | normal result with `grounded: false` and the "not found" answer, no model call |
+
+### Tests that prove it
+
+| Claim | Proved by |
+|---|---|
+| Unauthenticated or invalid-token MCP call -> 401 | `PolicyMcpIT.callWithoutTokenIsRejectedBeforeReachingTheTools` |
+| EMPLOYEE token cannot get HR-only content through `ask_policy` | `PolicyMcpIT.employeeCannotGetHrOnlyContentThroughAskPolicy` |
+| HR token gets the answer with a verified citation | `PolicyMcpIT.hrUserGetsTheAnswerWithAVerifiedCitation` |
+| Tool results carry citations for documents the caller may read | `PolicyMcpIT.employeeGetsGroundedAnswerWithCitationForAPolicyTheyMayRead` |
+| `list_documents` is filtered by role; `tools/list` shows both tools | `PolicyMcpIT.listDocumentsShowsOnlyWhatTheCallerMayRead`, `PolicyMcpIT.toolListShowsBothTools` |
+| Bad input is a tool error | `PolicyMcpIT.blankQuestionComesBackAsToolError`, `PolicyDocsMcpToolsTest.rejectsBlankOrTooLongQuestions` |
+| Roles from the token, user charged, rate limit before any work, fail closed without a user | `PolicyDocsMcpToolsTest` |
+
+### Limits
+
+- The client must send a token it got from `/api/auth/token`; access tokens expire after 15 minutes and there is no
+  MCP OAuth flow (no authorization-server discovery or protected-resource metadata), so a long-running client needs
+  a fresh token.
+- Only tools; no MCP resources or prompts. No streaming of partial answers.
+- `topK` is not exposed as a tool argument (the default `app.rag.top-k` is used).
+
+---
+
+## 7. Cross-cutting concerns
 
 ### Security flow
 1. `SecurityConfig.apiSecurity()`: stateless, CSRF off (no cookies), every endpoint authenticated except login,
-   refresh, logout, health/info and API docs.
+   refresh, logout, health/info and API docs. `/mcp` (MCP tools) is listed explicitly as authenticated.
 2. The resource server decodes the Bearer token with `SecurityConfig.jwtDecoder()`: HS256 signature, `exp`/`nbf`
    (60 s skew), issuer, and `token_use=access`. The `roles` claim becomes `ROLE_*` authorities.
 3. Endpoint rules: `@PreAuthorize("hasRole('ADMIN')")` on ingest, delete and eval; `/actuator/**` (except health and
@@ -439,12 +585,12 @@ never cached.
 ### Usage limits per user
 | Limit | Class | Default | What happens |
 |---|---|---|---|
-| Requests per minute on `/api/ask` | `RateLimiter` (token bucket) | 30 | 429 + `Retry-After` seconds |
+| Requests per minute on `/api/ask` and the MCP `ask_policy` tool (one shared bucket) | `RateLimiter` (token bucket) | 30 | 429 + `Retry-After` seconds (MCP: tool error) |
 | Model tokens per UTC day | `DailyTokenBudget` | 200,000 | 429 + `Retry-After` until midnight UTC |
 | Failed logins in a row per username | `LoginThrottle` | 5, then locked 15 min | 429 + `Retry-After` |
 
 Token counts come from the provider's reported usage (prompt + completion); if the provider reports none, an
-estimate of 4 characters per token is used. Both limits are in memory and per instance (see section 8).
+estimate of 4 characters per token is used. These limits are in memory and per instance (see section 10).
 
 ### Logging and audit
 SLF4J logs: one INFO line per uncached answer (user, audiences, retrieved chunks, grounded, citations, model tokens,
@@ -479,7 +625,7 @@ secret must be at least 32 characters). Main env vars:
 
 ---
 
-## 7. How to run and how to test
+## 8. How to run and how to test
 
 ### Run
 | Option | Command |
@@ -507,7 +653,7 @@ mvn verify     # unit + slice tests, Testcontainers integration tests, eval set,
 ```
 Docker must be running. No API keys needed: tests use offline stand-in models (`ExtractiveChatModel`,
 `HashingEmbeddingModel`, see [RAG guide section 19](docs/RAG-GUIDE.md#19-how-the-models-were-tested)).
-Current result: 112 unit/slice tests + 21 integration tests, 0 failures.
+Current result: 117 unit/slice tests + 28 integration tests, 0 failures.
 
 | Claim | Proved by |
 |---|---|
@@ -531,6 +677,7 @@ Current result: 112 unit/slice tests + 21 integration tests, 0 failures.
 | Concurrent identical uploads store one document | `PolicyRagIT.concurrentUploadsOfTheSameFileStoreItOnce` |
 | Metrics are ADMIN only, health is public | `PolicyRagIT.metricsEndpointIsAdminOnlyButHealthIsPublic` |
 | Only ADMIN can ingest / run eval | `ApiSecurityWebMvcTest.employeeCannotIngestDeleteOrRunEval`, `PolicyRagIT.onlyAdminsCanIngestAndIngestedDocsAreSearchableByTheirAudience` |
+| MCP tools: 401 without token, EMPLOYEE cannot reach HR content, verified citations, shared rate limit | `PolicyMcpIT`, `PolicyDocsMcpToolsTest` (details in section 6) |
 | Eval set passes with 0 access violations | `PolicyRagIT.evaluationSetPassesWithZeroAccessViolations` (writes `target/eval-report.json`) |
 
 CI (`.github/workflows/ci.yml`) runs `mvn -B verify` on every push and PR and uploads test reports, the eval report and
@@ -538,7 +685,7 @@ the JaCoCo report.
 
 ---
 
-## 8. Glossary (plain words)
+## 9. Glossary (plain words)
 
 | Term | Meaning in this project |
 |---|---|
@@ -566,7 +713,7 @@ the JaCoCo report.
 | **Token bucket** | Rate-limit algorithm: N tokens refill per minute, each request takes one |
 | **Problem details** | Standard JSON error body (RFC 9457) with `status`, `title`, `detail` |
 
-## 9. Not implemented / known limits
+## 10. Not implemented / known limits
 
 - **Single instance state.** Rate-limit buckets, daily token counters, login-failure counters, the answer cache and used refresh-token ids
   live in memory: per instance and lost on restart. With N instances the effective limits are N times higher.
@@ -580,7 +727,8 @@ the JaCoCo report.
   (SQL filter, citation verification) do not depend on it.
 - **Access tokens cannot be revoked** before expiry (15 min). Login lockout is per username only (no per-IP limit).
 - **Demo users in config**, not a real identity provider; HS256 shared secret.
-- **No MCP server or tools.** Where MCP would fit is described as future work in the RAG guide.
+- **MCP:** tools only (no resources/prompts); the client brings a 15-minute token from `/api/auth/token`, there is no
+  MCP OAuth discovery flow (section 6).
 - **No pagination** on `GET /api/documents`; ingestion is synchronous; no document versioning.
 - **Filtered HNSW search:** pgvector applies the `audience` filter to the candidates the HNSW index returns; with a very
   restrictive filter and a large corpus this can return fewer than `topK` chunks (pgvector iterative scans or

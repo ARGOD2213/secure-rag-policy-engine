@@ -8,7 +8,7 @@ Contents: 1 What RAG is · 2 Ingestion · 3 Chunking · 4 Embeddings · 5 Vector
 6 Top-K and threshold · 7 Metadata filtering · 8 Hybrid search · 9 Re-ranking · 10 Prompt construction ·
 11 Structured output · 12 Citations · 13 Hallucination control and abstention · 14 Prompt injection ·
 15 Per-user/role restrictions · 16 Model usage limits · 17 Caching · 18 Evaluation ·
-19 How the models were tested · 20 Observability · 21 Where MCP would fit · 22 Other advanced techniques
+19 How the models were tested · 20 Observability · 21 MCP: PolicyDocs as a tool for AI assistants · 22 Other advanced techniques
 
 ---
 
@@ -430,13 +430,40 @@ repo.
 
 **Not implemented:** distributed tracing export, dashboards, per-user usage reporting endpoint.
 
-## 21. Where MCP would fit (future work, no code)
+## 21. MCP: PolicyDocs as a tool for AI assistants
 
-MCP (Model Context Protocol) is a standard way for an AI client (a desktop chat app, an IDE agent, another service) to call
-tools exposed by a server. **There is no MCP code in this repo.** A natural extension would be an MCP server exposing
-two tools backed by the existing services: `search_policies(question)` -> `RetrievalService.retrieve()` and
-`ask_policy(question)` -> `AnswerService.answer()`, with the caller's identity mapped to roles so the same
-`AccessPolicy` filter applies. Spring AI provides MCP server starters that could host such tools.
+**What it is.** MCP (Model Context Protocol) is a standard way for an AI client (a chat app, an IDE agent, another
+service) to discover and call tools exposed by a server. The client sends JSON-RPC messages such as `tools/list` and
+`tools/call`; the server runs the tool and returns its result.
+
+**Why it matters for RAG.** An assistant that can call `ask_policy` gets grounded, cited answers instead of guessing.
+The danger is a second, weaker path to the data: if the tool skipped the role filter, any assistant could read HR
+documents. So the rule here is: **the MCP tools are thin wrappers over the existing services, nothing new.**
+
+**Where it is.**
+- Dependency: `spring-ai-starter-mcp-server-webmvc` (Spring AI BOM). Config `spring.ai.mcp.server.*` in
+  `application.yml`: `protocol: STATELESS` (each message is one `POST /mcp`), `type: SYNC`.
+- `mcp/PolicyDocsMcpTools.java`:
+  - `askPolicy(question)` (tool `ask_policy`) -> `RateLimiter.acquire()` -> `CurrentUser.visibleAudiences()` ->
+    `AnswerService.answer(question, null, audiences, user)`. Same cache, token budget, injection guard, audience
+    filter in SQL (section 15) and citation verification (section 12) as `POST /api/ask`.
+  - `listDocuments()` (tool `list_documents`) -> `PolicyDocumentRepository.findByAudienceIn()`.
+  - `requireCaller()` takes the user from `SecurityContextHolder` and refuses when there is none (fail closed).
+- `mcp/McpToolsConfig.java` registers the `@Tool` methods (`MethodToolCallbackProvider`); the starter offers every
+  `ToolCallbackProvider` bean as MCP tools.
+- `security/SecurityConfig.java`: `/mcp` needs the same Bearer access token as the REST API (401 otherwise).
+
+**How identity reaches the tool.** The JWT filter authenticates the `POST /mcp` request first. On servlet transports
+Spring AI runs sync tools on the same request thread, so the tool sees the caller in `SecurityContextHolder` and maps
+the token's roles to audiences exactly like `AskController`.
+
+**Tests.** `PolicyMcpIT` (Testcontainers + stand-in models, real JSON-RPC over MockMvc): no token -> 401; an EMPLOYEE
+token calling `ask_policy` gets `grounded: false` and no HR text; an HR token gets the answer with a verified
+citation; `list_documents` is filtered by role. `PolicyDocsMcpToolsTest`: roles from the token, user charged for
+tokens, rate limit checked before any work, refusal without a user.
+
+**Not implemented:** MCP resources and prompts, a `search_policies` tool that returns raw chunks, and the MCP OAuth
+authorization flow (the client must bring a token from `/api/auth/token`). How to connect a client: README section 6.
 
 ## 22. Other advanced techniques (not implemented)
 

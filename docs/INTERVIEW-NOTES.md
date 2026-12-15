@@ -259,6 +259,22 @@ would be options. The model call dominates latency and cost, which is why the ca
 call" rule, the rate limiter and the daily token budget exist.
 
 **Is there re-ranking or MCP?**
-No. Ordering is Reciprocal Rank Fusion of vector and keyword ranks; a cross-encoder re-ranker would go after
-`HybridRanker.fuse()` in `RetrievalService.retrieve()`. There is no MCP code; the RAG guide describes where an MCP
-server exposing `search_policies` / `ask_policy` tools would fit.
+No re-ranking: ordering is Reciprocal Rank Fusion of vector and keyword ranks; a cross-encoder re-ranker would go after
+`HybridRanker.fuse()` in `RetrievalService.retrieve()`. MCP: yes. `PolicyDocsMcpTools` exposes `ask_policy` and
+`list_documents` at `POST /mcp` through the Spring AI MCP server starter (README section 6).
+
+**How do you stop an AI assistant from using MCP to read documents its user may not see?**
+The tools add no new data path. `/mcp` sits behind the same JWT filter (no token -> 401), and `askPolicy()` calls the
+same `RateLimiter`, `CurrentUser.visibleAudiences()` and `AnswerService.answer()` as `AskController`, so the audience
+filter runs in SQL and citations are verified the same way. The roles come from the token, never from tool arguments.
+`PolicyMcpIT.employeeCannotGetHrOnlyContentThroughAskPolicy` proves it end to end.
+
+**Why the stateless MCP protocol?**
+Each MCP message is one `POST /mcp` with its own Bearer token, so security is checked on every call, there is no MCP
+session to hijack or to outlive the token, and any instance can serve any call. The trade-off: no server-to-client
+notifications or streaming, which these two tools do not need.
+
+**How does the tool know who the user is?**
+On servlet transports Spring AI runs sync tools on the request thread, so `SecurityContextHolder` still holds the
+`Authentication` the JWT filter created. `requireCaller()` refuses when it is empty instead of answering with default
+roles.

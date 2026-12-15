@@ -30,7 +30,8 @@ text. Heading-aware splitting is not implemented. Proof: `DocumentChunkingTest`.
 
 **What happens to existing documents when you change chunk size or overlap?**
 Nothing: chunking runs at ingestion, so old `vector_store` rows keep their old split. To re-chunk, delete the document
-and upload it again (uploading the same bytes without deleting returns 409). Seed policies load only into an empty
+and upload it again (uploading the same bytes without deleting returns 409), or send new text with
+`PUT /api/documents/{id}/text` (`DocumentIngestionService.replace()`), which swaps the chunks in one transaction and keeps the id. Seed policies load only into an empty
 catalogue, so re-chunking them means starting from an empty database. Same rule as changing the embedding model.
 Every chunk carries `document_id`, `title`, `audience`, `chunk_index` and `source` metadata.
 
@@ -251,8 +252,9 @@ The catalogue row and the chunks are written in the same transaction (PgVectorSt
 everything rolls back. The catalogue never lists a document without vectors.
 
 **What if the model is slow or down?**
-HTTP client timeouts (5 s connect, 60 s read) and at most 3 Spring AI retries with short backoff, then 503 with
-`Retry-After`. Request threads are virtual threads (`spring.threads.virtual.enabled`), so threads blocked on the model
+HTTP client timeouts (5 s connect, 60 s read, `MODEL_READ_TIMEOUT`) and at most 3 Spring AI retries with short backoff,
+then 503 with `Retry-After`. `ProductionWiringIT.modelHttpClientGivesUpAfterTheConfiguredReadTimeout` proves the timeout
+reaches the client Spring AI uses. Request threads are virtual threads (`spring.threads.virtual.enabled`), so threads blocked on the model
 are cheap.
 
 **What happens if a client retries a request?**
@@ -261,8 +263,9 @@ retried upload never stores a duplicate. Delete: the second call answers 404, th
 idempotent on purpose; the second use of a refresh token is rejected (replay protection).
 
 **Which locking does the project use?**
-No optimistic version columns and no `SELECT ... FOR UPDATE`. Database level: the unique index on `content_sha256`
-serializes concurrent uploads of the same file. In memory: `ConcurrentHashMap.putIfAbsent` (refresh tokens, one atomic
+No optimistic version columns. Database level: the unique index on `content_sha256` serializes concurrent uploads of
+the same file, and `PUT /api/documents/{id}/text` takes a row lock (`SELECT ... FOR UPDATE` in
+`PolicyDocumentRepository.findByIdForUpdate()`) so two replaces of one document run one after the other. In memory: `ConcurrentHashMap.putIfAbsent` (refresh tokens, one atomic
 step), `computeIfAbsent` + `synchronized` per user (rate-limit buckets, token budget), `synchronized` cache methods with
 a generation counter (answer cache).
 

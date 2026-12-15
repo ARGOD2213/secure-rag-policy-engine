@@ -7,6 +7,7 @@ able to open any class, explain what it does, and answer "what happens if...?" q
 
 - RAG concepts from basic to advanced, each mapped to the code: **[docs/RAG-GUIDE.md](docs/RAG-GUIDE.md)**
 - Short interview Q&A: **[docs/INTERVIEW-NOTES.md](docs/INTERVIEW-NOTES.md)**
+- Interview question bank, each answer pointing to the class, method and test that show it: **[docs/INTERVIEW-QA.md](docs/INTERVIEW-QA.md)**
 
 ---
 
@@ -97,11 +98,16 @@ src/main/java/io/github/argod2213/policyrag
 ├── access/
 │   ├── Audience.java                  enum PUBLIC, EMPLOYEE, HR, FINANCE, LEGAL (+ safe parse)
 │   └── AccessPolicy.java              roles -> visible audiences; SQL filter; post-retrieval re-check
+├── audit/
+│   ├── QuestionAuditController.java   GET /api/admin/audit (ADMIN): who asked what, which documents were cited
+│   ├── QuestionAuditService.java      records one row per answered question (question stored as SHA-256)
+│   ├── QuestionAuditRepository.java   plain SQL on table question_audit
+│   └── QuestionAuditEntry.java        one audit row
 ├── config/
 │   └── AppProperties.java             all app.* settings as typed, validated records
 ├── document/
-│   ├── DocumentController.java        GET/POST/DELETE /api/documents
-│   ├── DocumentIngestionService.java  extract -> normalize -> chunk -> insert catalogue row -> embed + store
+│   ├── DocumentController.java        GET/POST/PUT/DELETE /api/documents
+│   ├── DocumentIngestionService.java  ingest(), replace(), delete(): extract -> normalize -> chunk -> catalogue row -> embed + store
 │   ├── PolicyDocumentRepository.java  plain SQL (JdbcClient) on table policy_document
 │   ├── PolicyDocument.java            catalogue row record
 │   ├── CorpusChangedEvent.java        "documents changed" event, clears the answer cache
@@ -146,6 +152,7 @@ src/main/java/io/github/argod2213/policyrag
 src/main/resources
 ├── application.yml                    all configuration with env-var overrides
 ├── db/migration/V1__policy_document.sql   Flyway: pgvector extension + policy_document table
+├── db/migration/V2__question_audit.sql    Flyway: question_audit table + indexes
 ├── seed/                              9 sample policies of a fictional company (front matter: title, audience)
 └── eval/eval-set.json                 16 labelled evaluation questions
 src/test/java/...                      unit, @WebMvcTest slice and Testcontainers integration tests (section 8)
@@ -156,7 +163,7 @@ infra/aws/                             Terraform (VPC, ALB, ECS Fargate, RDS pgv
 
 ## 4. Database
 
-Two tables. Flyway creates `policy_document`; Spring AI's `PgVectorStore` creates `vector_store`
+Three tables. Flyway creates `policy_document` and `question_audit`; Spring AI's `PgVectorStore` creates `vector_store`
 (`spring.ai.vectorstore.pgvector.initialize-schema: true`).
 
 ### `policy_document` – one row per uploaded document (the catalogue)
@@ -188,7 +195,24 @@ Indexes:
 - **GIN on `to_tsvector('english', content)`** named `vector_store_content_fts_idx` – created at startup by
   `KeywordSearch.ensureIndex()` (it cannot be a Flyway migration because Spring AI creates the table after Flyway runs).
 
-There is no foreign key between the two tables (the link is `metadata->>'document_id'`); consistency is kept by
+### `question_audit` – one row per answered question (V2__question_audit.sql)
+
+| Column | Type | Why it exists |
+|---|---|---|
+| `id` | `BIGSERIAL` primary key | Row id; also the tie-breaker for newest-first paging |
+| `username` | `VARCHAR(128)` | Who asked (from the JWT) |
+| `channel` | `VARCHAR(16)` + `CHECK (channel IN ('API','MCP'))` | `POST /api/ask` or the MCP `ask_policy` tool |
+| `question_sha256` | `CHAR(64)` | SHA-256 of the trimmed, lower-cased question. **Not the text**: questions can hold personal data |
+| `question_length` | `INTEGER` | Size of the question, without storing it |
+| `audiences` | `VARCHAR(255)` | The audiences the caller could see, e.g. `EMPLOYEE,PUBLIC` |
+| `cited_document_ids` | `UUID[]` | Which documents the answer cited (what the user was shown). The answer text is not stored |
+| `grounded` | `BOOLEAN` | Did the answer have a verified citation |
+| `asked_at` | `TIMESTAMPTZ` | When |
+
+Indexes: `question_audit_asked_at_idx` (newest first), `question_audit_username_idx` (`username, asked_at`) for
+"what did this user ask", GIN `question_audit_cited_idx` on `cited_document_ids` for "who was shown document X".
+
+There is no foreign key between `policy_document` and `vector_store` (the link is `metadata->>'document_id'`); consistency is kept by
 writing and deleting both inside one transaction (see the document endpoints below).
 
 ---
@@ -208,8 +232,10 @@ an unexpected error (e.g. database down) is a plain 500 from Spring Boot's defau
 | GET | `/api/documents` | any authenticated user |
 | POST | `/api/documents` (multipart) | ADMIN |
 | POST | `/api/documents/text` | ADMIN |
+| PUT | `/api/documents/{id}/text` | ADMIN |
 | DELETE | `/api/documents/{id}` | ADMIN |
 | POST | `/api/eval/run` | ADMIN |
+| GET | `/api/admin/audit` | ADMIN |
 | POST | `/mcp` (MCP tools `ask_policy`, `list_documents`) | any authenticated user (section 6) |
 | GET | `/actuator/health`, `/actuator/info` | anyone (`/actuator/metrics` and other actuator endpoints: ADMIN) |
 
@@ -394,8 +420,36 @@ Response: `201 Created` with the `PolicyDocument`. Duplicate: `409` with `existi
   (max 500,000 chars), file not empty, max upload 20 MB -> 400.
 - *Failure:* embedding provider down -> exception, transaction rolls back, nothing stored (500 to the caller).
 - *Security:* `@PreAuthorize("hasRole('ADMIN')")`; an employee gets 403, no token gets 401.
-- *Not implemented:* same title with different content is allowed (title is not unique); no versioning of documents;
-  ingestion is synchronous (no background job).
+- *Not implemented:* same title with different content is allowed (title is not unique); no version history of
+  documents (`PUT .../text` overwrites, section 5.6b); ingestion is synchronous (no background job).
+
+### 5.6b `PUT /api/documents/{id}/text` – replace a document's content (ADMIN)
+
+Body: same JSON as `POST /api/documents/text`. Response: `200 OK` with the updated `PolicyDocument` (same `id`,
+original `createdBy`/`createdAt`). Unknown id -> `404`; content that another document already has -> `409` with
+`existingDocumentId`.
+
+**Flow:** `DocumentController.replaceText()` -> `DocumentIngestionService.replace()` (one `@Transactional`):
+1. `PolicyDocumentRepository.findByIdForUpdate()` reads the row with `SELECT ... FOR UPDATE` (404 if missing).
+2. Same hash, title and audience as now -> return the row unchanged (no paid re-embedding).
+   `findBySha256()`: the new bytes belong to another document -> 409.
+3. `extractText()` + `normalize()` + `chunk()` **before** anything is deleted, so a bad file changes nothing (400).
+4. `VectorStore.delete(document_id == id)` removes the old chunks, `VectorStore.add()` embeds and inserts the new ones.
+5. `PolicyDocumentRepository.updateContent()` updates title, audience, hash and chunk count.
+6. `CorpusChangedEvent(REPLACED)` -> `AnswerCache.onCorpusChanged()` clears the cache after commit.
+
+**Interview angles**
+- *Transactions / safe order:* delete-old and insert-new chunks and the row update commit together. If embedding fails
+  (model down), everything rolls back and the old version is still searchable: no window with zero chunks or with old
+  and new chunks mixed (other readers keep seeing the old committed chunks until commit).
+- *Concurrency:* pessimistic lock. A second replace of the same id waits on the row lock until the first commits.
+  A concurrent upload of the same new bytes is still stopped by the unique index `policy_document_sha_unique` -> 409.
+- *Idempotency:* sending the same PUT twice: the second call sees the same hash and returns without re-embedding.
+- *Why keep the id:* audit rows and links that point at the document stay valid. Delete + re-upload also works but
+  gives a new id.
+- *Proof:* `PolicyRagIT.replacingADocumentSwapsItsChunksAndKeepsItsId` (403 for employees, 404, only new chunks stored,
+  empty file leaves the old chunks, 409 on another document's content).
+- *Not implemented:* multipart replace (text/Markdown only), version history.
 
 ### 5.7 `DELETE /api/documents/{id}` – delete a document (ADMIN)
 
@@ -411,6 +465,35 @@ Response: `204 No Content`; unknown id -> `404`.
 - *Concurrency:* two concurrent deletes of the same id are not locked against each other; both may answer 204, and
   the result is still consistent (everything deleted once).
 - *Caching:* cleared after commit, so no cached answer can cite the deleted document afterwards.
+
+### 5.7b `GET /api/admin/audit` – document access audit (ADMIN)
+
+Query parameters (all optional): `username`, `documentId`, `page` (default 0), `size` (default 50, max 200).
+Response: `{ "page": 0, "size": 50, "entries": [ { "username": "felix", "channel": "API", "questionSha256": "...",
+"questionLength": 52, "audiences": "EMPLOYEE,FINANCE,PUBLIC", "citedDocumentIds": ["..."], "grounded": true,
+"askedAt": "..." } ] }`.
+
+**Write path:** `AskController.ask()` and `PolicyDocsMcpTools.askPolicy()`, after the answer, call
+`QuestionAuditService.record()` -> `QuestionAuditRepository.insert()` (table `question_audit`). Cached answers are
+recorded too (the audit is about who saw what, not about model calls). A question that fails (429, 503, 400) is not
+an answered question and gets no row.
+
+**Read path:** `QuestionAuditController.list()` -> `QuestionAuditService.page()` -> `QuestionAuditRepository.findPage()`
+(newest first, `LIMIT/OFFSET`).
+
+**Interview angles**
+- *Question hash, not text (privacy):* people type personal details into questions; the audit table lives long and is
+  read by admins. The SHA-256 of the normalized question proves a given question was asked (hash it, compare) and
+  shows repeats, without storing the words. The answer text is not stored either; `cited_document_ids` says what the
+  user was shown. If compliance needed the text, it would be stored encrypted with a retention period.
+- *Failure handling:* if the audit insert fails, `QuestionAuditService.record()` logs an ERROR and the user still gets
+  the answer (it is already access-checked). A stricter rule could fail the request instead.
+- *Security:* `@PreAuthorize("hasRole('ADMIN')")`: employee 403, no token 401. `size` above 200 -> 400 (Spring MVC
+  method validation).
+- *Proof:* `PolicyRagIT.everyAnsweredQuestionIsAuditedAndOnlyAdminsCanReadTheAudit`, `QuestionAuditServiceTest`,
+  `PolicyDocsMcpToolsTest.askPolicyUsesTheTokensRolesAndChargesTheUser` (MCP channel).
+- *Not implemented:* retention/clean-up job, total count in the page response, retrieved-but-not-cited chunk ids
+  (retrieval is already audience-filtered, and a cached answer has no retrieval step).
 
 ### 5.8 `POST /api/eval/run` – evaluate the RAG pipeline (ADMIN)
 
@@ -577,7 +660,7 @@ Not rate limited, like the REST list endpoint.
    refresh, logout, health/info and API docs. `/mcp` (MCP tools) is listed explicitly as authenticated.
 2. The resource server decodes the Bearer token with `SecurityConfig.jwtDecoder()`: HS256 signature, `exp`/`nbf`
    (60 s skew), issuer, and `token_use=access`. The `roles` claim becomes `ROLE_*` authorities.
-3. Endpoint rules: `@PreAuthorize("hasRole('ADMIN')")` on ingest, delete and eval; `/actuator/**` (except health and
+3. Endpoint rules: `@PreAuthorize("hasRole('ADMIN')")` on ingest, replace, delete, eval and the audit endpoint; `/actuator/**` (except health and
    info) is ADMIN only in `SecurityConfig.apiSecurity()`.
 4. Data rules: `AccessPolicy` (audiences) in every SQL query that reads documents or chunks.
 5. **401 vs 403** (`ProblemDetailsSecurityHandler`): 401 = "we don't know who you are" (no token, bad signature,
@@ -614,7 +697,9 @@ SLF4J logs: one INFO line per uncached answer (user, audiences, retrieved chunks
 warning count; the question text is not logged), blocked questions and redacted sources (WARN), dropped citations (INFO), access-filter bypass (ERROR),
 model failures (ERROR), each ingestion (INFO). `policy_document.created_by/created_at` record who uploaded what.
 Spring AI's Micrometer observation auto-configuration is on the classpath, so chat, embedding and vector-store calls
-are observed and visible through `/actuator/metrics` (not separately tested here). There is no separate audit table.
+are observed and visible through `/actuator/metrics` (not separately tested here). The `question_audit` table records
+every answered question (user, channel, question hash, audiences, cited document ids, time), readable by admins at
+`GET /api/admin/audit` (section 5.7b).
 
 ### Configuration
 Everything is in `application.yml` under `app.*`, bound to `AppProperties` (validated at startup: e.g. the JWT
@@ -640,6 +725,7 @@ secret must be at least 32 characters). Main env vars:
 | `DAILY_TOKEN_BUDGET_PER_USER` | `200000` | Model tokens per user per UTC day |
 | `ANSWER_CACHE_ENABLED` | `true` | Answer cache |
 | `SEED_ENABLED` | `true` | Load sample documents on first start |
+| `MODEL_READ_TIMEOUT` / `MODEL_CONNECT_TIMEOUT` | `60s` / `5s` | HTTP timeouts for model calls (`spring.http.client.*`); a timeout -> 503 |
 | `PORT` | `8080` | HTTP port |
 
 ---
@@ -672,7 +758,7 @@ mvn verify     # unit + slice tests, Testcontainers integration tests, eval set,
 ```
 Docker must be running. No API keys needed: tests use offline stand-in models (`ExtractiveChatModel`,
 `HashingEmbeddingModel`, see [RAG guide section 19](docs/RAG-GUIDE.md#19-how-the-models-were-tested)).
-Current result: 134 unit/slice tests + 28 integration tests, 0 failures.
+Current result: 141 unit/slice tests + 32 integration tests, 0 failures.
 
 | Claim | Proved by |
 |---|---|
@@ -686,6 +772,9 @@ Current result: 134 unit/slice tests + 28 integration tests, 0 failures.
 | Prompt injection in questions and documents is neutralized | `PromptInjectionGuardTest`, `AnswerServiceInjectionTest`, `PolicyRagIT.poisonedDocumentCannotHijackTheAnswerOrSurfaceRestrictedSources`, `PolicyRagIT.injectionAttemptInQuestionIsBlockedBeforeTheModel` |
 | No false positives on real policy text | `PromptInjectionGuardTest.noSeedDocumentOrEvalQuestionIsFlagged` |
 | Model down -> 503; bad JSON -> fail closed; leaks withheld; failures not cached | `AnswerServiceFailureTest` |
+| Model read timeout is really applied to the model HTTP client, and a timeout becomes 503 + `Retry-After` | `ProductionWiringIT.modelHttpClientGivesUpAfterTheConfiguredReadTimeout`, `AnswerServiceFailureTest.modelReadTimeoutSurfacesAsModelUnavailable`, `AskRateLimitWebMvcTest.modelTimeoutGets503WithRetryAfter` |
+| Replacing a document swaps its chunks in one transaction and keeps its id | `PolicyRagIT.replacingADocumentSwapsItsChunksAndKeepsItsId` |
+| Every answered question is audited (hash, not text); only ADMIN reads the audit | `PolicyRagIT.everyAnsweredQuestionIsAuditedAndOnlyAdminsCanReadTheAudit`, `QuestionAuditServiceTest` |
 | RRF ordering | `HybridRankerTest` |
 | Faithfulness: invented sentence counted, stand-in model answer scores 1.0, fields in the JSON | `FaithfulnessCheckTest`, `PolicyRagIT.hrUserCanAnswerTheSameQuestion` |
 | Chunk overlap: last N words of the previous chunk, same metadata, short docs stay one chunk | `DocumentChunkingTest` |
@@ -731,7 +820,7 @@ the JaCoCo report.
 | **Idempotent** | Repeating a request has the same effect as doing it once (e.g. logout, re-uploading the same file -> 409) |
 | **Race condition** | Two requests interleave and produce a wrong result (e.g. two uploads of one file both stored) |
 | **Atomic operation** | One step no other thread can interrupt (`putIfAbsent`, `computeIfAbsent`, a unique-index insert) |
-| **Optimistic / pessimistic locking** | Version-check-on-write vs. lock-before-read. Neither is used here; the unique index and in-memory atomic operations cover the races this project has |
+| **Optimistic / pessimistic locking** | Version-check-on-write vs. lock-before-read. Pessimistic: `SELECT ... FOR UPDATE` in `PolicyDocumentRepository.findByIdForUpdate()` (document replace). No optimistic version column; the unique index and in-memory atomic operations cover the other races |
 | **Transaction** | A group of DB writes that commit together or roll back together (`@Transactional` on ingest and delete) |
 | **JWT, `jti`, `token_use`** | Signed token; its unique id; a claim telling access and refresh tokens apart |
 | **Token rotation** | Each refresh returns a new refresh token and invalidates the old one |
@@ -756,7 +845,8 @@ the JaCoCo report.
 - **Demo users in config**, not a real identity provider; HS256 shared secret.
 - **MCP:** tools only (no resources/prompts); the client brings a 15-minute token from `/api/auth/token`, there is no
   MCP OAuth discovery flow (section 6).
-- **No pagination** on `GET /api/documents`; ingestion is synchronous; no document versioning.
+- **No pagination** on `GET /api/documents`; ingestion is synchronous; replace overwrites (no version history).
+- **Audit:** no retention job; failed questions (429/503) are not audited; the question is stored only as a hash.
 - **Filtered HNSW search:** pgvector applies the `audience` filter to the candidates the HNSW index returns; with a very
   restrictive filter and a large corpus this can return fewer than `topK` chunks (pgvector iterative scans or
   per-audience partial indexes would fix it; not configured).

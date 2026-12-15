@@ -33,7 +33,7 @@ with **verified citations**. If nothing relevant is visible, it says "not found"
 
 ```mermaid
 flowchart LR
-    U[Client] -- "POST /api/auth/token<br/>/refresh, /logout" --> AUTH[AuthController<br/>TokenService<br/>RefreshTokenStore]
+    U[Client] -- "POST /api/auth/token<br/>/refresh, /logout" --> AUTH[AuthController<br/>LoginThrottle<br/>TokenService<br/>RefreshTokenStore]
     U -- "Bearer JWT<br/>POST /api/ask" --> ASK[AskController]
     ASK --> RL[RateLimiter<br/>requests / minute]
     ASK --> CU["CurrentUser + AccessPolicy<br/>roles -> audiences"]
@@ -54,8 +54,8 @@ flowchart LR
 
 **Components, one paragraph each**
 
-- **`security/`** – Login (`AuthController`) checks the username/password and `TokenService` issues a 15-minute
-  access token (with roles) and an 8-hour single-use refresh token. `SecurityConfig` makes every other endpoint
+- **`security/`** – Login (`AuthController`) checks the username/password (with `LoginThrottle` locking a username
+  after 5 failures) and `TokenService` issues a 15-minute access token (with roles) and an 8-hour single-use refresh token. `SecurityConfig` makes every other endpoint
   require a valid access token. `ProblemDetailsSecurityHandler` writes the 401/403 bodies.
 - **`access/`** – `AccessPolicy` is the single place that decides "which audiences can this caller see". It turns
   roles into audiences, builds the SQL filter, and re-checks retrieved chunks.

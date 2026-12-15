@@ -60,7 +60,17 @@ public record AppProperties(@Valid @NotNull Security security,
                       @DecimalMin("0.0") @DecimalMax("1.0") @DefaultValue("0.3") double similarityThreshold,
                       @Min(50) @DefaultValue("600") int maxSnippetChars,
                       @DefaultValue("true") boolean hybridSearch,
-                      @Min(1) @DefaultValue("60") int rrfK) {
+                      @Min(1) @DefaultValue("60") int rrfK,
+                      @Valid @DefaultValue Rerank rerank) {
+    }
+
+    /**
+     * Second-pass re-ranking, see {@code Reranker}: fetch {@code candidates} chunks, re-score them and
+     * keep topK. {@code lexicalWeight} is how much the question-term overlap counts (0..1).
+     */
+    public record Rerank(@DefaultValue("true") boolean enabled,
+                         @Min(1) @DefaultValue("20") int candidates,
+                         @DecimalMin("0.0") @DecimalMax("1.0") @DefaultValue("0.5") double lexicalWeight) {
     }
 
     public record Ingestion(@Min(50) @DefaultValue("350") int chunkSizeTokens,

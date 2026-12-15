@@ -46,7 +46,7 @@ retrieval hit rate starts to drop. The model is never called when nothing passes
 **Do you do hybrid search?**
 Yes. `RetrievalService` runs the pgvector search and `KeywordSearch` (PostgreSQL full-text, `plainto_tsquery`,
 `ts_rank_cd`) over the same `vector_store` rows, then `HybridRanker` merges them with Reciprocal Rank Fusion
-(`1 / (60 + rank)` summed over both lists). Each side fetches `2 × topK` candidates. Why:
+(`1 / (60 + rank)` summed over both lists). Each side fetches 20 candidates (with re-ranking on; `2 × topK` without). Why:
 embeddings handle meaning ("work from home" vs "remote work") but are weak on exact tokens such as `L3`, `$50,000`
 or `MFA`; full-text is the opposite. RRF uses only positions, so cosine scores and `ts_rank` never need to be put on
 one scale. The full-text query requires every term (AND), so keyword-only hits are precise even though they are not
@@ -258,9 +258,17 @@ is comfortable into the millions of chunks; beyond that, read replicas for searc
 would be options. The model call dominates latency and cost, which is why the cache, the "no relevant context, no
 call" rule, the rate limiter and the daily token budget exist.
 
-**Is there re-ranking or MCP?**
-No re-ranking: ordering is Reciprocal Rank Fusion of vector and keyword ranks; a cross-encoder re-ranker would go after
-`HybridRanker.fuse()` in `RetrievalService.retrieve()`. MCP: yes. `PolicyDocsMcpTools` exposes `ask_policy` and
+**Is there re-ranking?**
+Yes, a cheap one. `RetrievalService.retrieve()` fetches 20 candidates per search, `HybridRanker.fuse()` merges them, and
+`Reranker.rerank()` keeps the best `topK` by `finalScore = 0.5 x rankScore + 0.5 x termOverlap`, where
+`rankScore = (n - position) / n` and `termOverlap` is the share of the question's key terms found in the chunk.
+Why not a cross-encoder: no extra model call per question, no new dependency, deterministic, explainable by hand.
+Weakness: it matches words, not meaning, which is why the first-pass order still counts for half. `RAG_RERANK=false`
+switches it off. Proof: `RerankerTest`, `RetrievalServiceTest.rerankerMovesTheChunkThatCoversTheQuestionAboveHigherRankedNoise`;
+the eval still has 0 access violations because re-ranking only reorders chunks that already passed the SQL filter.
+
+**Is there MCP?**
+Yes. `PolicyDocsMcpTools` exposes `ask_policy` and
 `list_documents` at `POST /mcp` through the Spring AI MCP server starter (README section 6).
 
 **How do you stop an AI assistant from using MCP to read documents its user may not see?**

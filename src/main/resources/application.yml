@@ -112,6 +112,11 @@ app:
     # Fuse pgvector similarity with PostgreSQL full-text search (Reciprocal Rank Fusion)
     hybrid-search: ${RAG_HYBRID_SEARCH:true}
     rrf-k: 60
+    # Second pass (Reranker): fetch 'candidates' chunks, re-score by question-term overlap, keep top-k
+    rerank:
+      enabled: ${RAG_RERANK:true}
+      candidates: 20
+      lexical-weight: 0.5
   guard:
     # Refuse questions that match prompt-injection rules before retrieval or any model call
     block-suspicious-questions: ${GUARD_BLOCK_QUESTIONS:true}

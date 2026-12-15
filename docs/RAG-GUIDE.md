@@ -47,7 +47,7 @@ flowchart TD
     F -- "used up" --> X2["429 + Retry-After (midnight UTC)"]
     F --> G{"PromptInjectionGuard.scan()<br/>on the question"}
     G -- "override attempt" --> X3["refusal answer, no retrieval, no model"]
-    G --> H["RetrievalService.retrieve()<br/>vector search + KeywordSearch.search()<br/>both with audience IN (...) in SQL<br/>HybridRanker.fuse() + AccessPolicy.canSee()"]
+    G --> H["RetrievalService.retrieve()<br/>vector search + KeywordSearch.search()<br/>both with audience IN (...) in SQL<br/>HybridRanker.fuse() + Reranker.rerank() + AccessPolicy.canSee()"]
     H -- "no chunks" --> X4["'not found', model NOT called"]
     H --> I["PromptInjectionGuard.sanitize()<br/>redact instruction-like sentences, escape markup"]
     I --> J["AnswerService.callModel()<br/>PromptFactory system + user prompt<br/>ChatClient ... responseEntity(LlmAnswer.class)"]
@@ -152,7 +152,9 @@ ingestion, one backup, and the access filter is plain SQL. pgvector + HNSW is co
 
 **Here:** `RetrievalService.retrieve()` and `RetrievalService.effectiveTopK()`
 - `topK` default **5** (`app.rag.top-k`), the request may ask 1..20 but it is capped at **10** (`max-top-k`).
-- With hybrid search on, each search fetches `2 x topK` candidates and RRF keeps the best `topK`.
+- Candidates per search (`RetrievalService.candidateCount()`): with re-ranking on (default) each search fetches
+  `app.rag.rerank.candidates` = **20** and the re-ranker keeps the best `topK` (section 9). With re-ranking off: `2 x topK`
+  with hybrid search (RRF keeps `topK`), exactly `topK` for plain vector search.
 - `similarityThreshold` **0.3** (`RAG_SIMILARITY_THRESHOLD`), 0.1 in tests because the hashing embedder gives lower scores.
 
 **Trade-offs:** more chunks = better recall but more tokens and more distracting text. A higher threshold = fewer
@@ -192,12 +194,38 @@ JSON-path condition on `metadata` inside the same SQL query as the vector search
 
 ## 9. Re-ranking
 
-**What:** after retrieving candidates, a second, more expensive model (a cross-encoder or an LLM) re-scores each
-(question, chunk) pair and reorders them.
+**What:** retrieve a wider pool of candidates first, then re-score each (question, chunk) pair with a second scorer
+and keep only the best `topK`. Usually the second scorer is a cross-encoder or an LLM; here it is a cheap lexical one.
 
-**Here: not implemented.** The final order is the RRF order from section 8. Where it would go: in
-`RetrievalService.retrieve()` after `HybridRanker.fuse()` (fetch e.g. 20 candidates, re-rank, keep `topK`). Trade-off:
-better precision vs. an extra model call per question (latency and cost).
+**Here: implemented** in `rag/Reranker.rerank()`, called from `RetrievalService.retrieve()` right after
+`HybridRanker.fuse()` (or after plain vector search when hybrid search is off).
+1. Each search fetches `app.rag.rerank.candidates` = 20 chunks (`RetrievalService.candidateCount()`); RRF keeps all
+   of them instead of cutting to `topK`.
+2. `Reranker.rerank()` scores each candidate at position `p` (0 = best) of `n`:
+   - `rankScore = (n - p) / n` (1.0 for the first, 1/n for the last; the first-pass order, scale-free like RRF)
+   - `termOverlap` = share of the question's key terms that appear in the chunk (`KeyTerms.of()` lower-cases, drops
+     filler words, strips plurals; keeps amounts like `$500` and codes like `L3`)
+   - `finalScore = (1 - w) * rankScore + w * termOverlap`, `w` = `app.rag.rerank.lexical-weight` = 0.5
+3. Sort by `finalScore` (stable: ties keep the first-pass order) and keep `topK`. The Java audience re-check and the
+   `S1..Sn` labels come after, unchanged.
+
+Worked example (`RerankerTest.candidateCoveringAllQuestionTermsMovesAboveOneCoveringFewer`): 4 candidates, question
+"travel hotel expense". The 1st covers 1 of 3 terms: `0.5 * 1.0 + 0.5 * 0.33 = 0.67`. The 3rd covers all 3:
+`0.5 * 0.5 + 0.5 * 1.0 = 0.75`, so it moves to the top.
+
+**Why lexical and not a cross-encoder:** no extra model call per question (no added latency or cost), no new
+dependency, deterministic, and every score can be explained by hand. The weight stays at 0.5 so the first-pass order
+(meaning from embeddings, exact words from full-text) still counts for half; word overlap alone would miss synonyms.
+Switch it off with `RAG_RERANK=false` (`app.rag.rerank.enabled`).
+
+**Tests:** `RerankerTest` (ordering, weight 0 keeps the order, ties stable, `topK` cut, key-term rules),
+`RetrievalServiceTest.rerankerMovesTheChunkThatCoversTheQuestionAboveHigherRankedNoise`,
+`RetrievalServiceTest.withRerankOffHybridSearchFetchesTwiceTopKAndPlainVectorSearchExactlyTopK`, and the eval
+(`PolicyRagIT.evaluationSetPassesWithZeroAccessViolations`) still passes with 0 access violations and the same scores
+(hit rate 1.0, citation accuracy 0.917): every seed policy is a single chunk, so re-ranking changes the order of the
+retrieved chunks but not which documents are found.
+
+**Not implemented:** a cross-encoder or LLM re-ranker, MMR (diversity between near-duplicate chunks).
 
 ## 10. Prompt construction and grounding rules
 
@@ -409,6 +437,7 @@ coverage **0.938**, abstention accuracy **0.938** (15/16), access violations **0
 | Abstention / no model call without context | `PolicyRagIT.modelIsNotCalledWhenNothingRelevantIsVisible`, `AnswerServiceVerifyTest.modelAbstentionIsPassedThroughAsUngrounded` | "not found" and zero model calls when nothing visible is relevant |
 | Model failures | `AnswerServiceFailureTest` | outage -> 503, non-JSON -> fail closed, prompt leak withheld, failures not cached |
 | Hybrid ranking (RRF) | `HybridRankerTest` | a chunk found by both searches ranks first; keyword-only hits fill free slots |
+| Re-ranking | `RerankerTest`, `RetrievalServiceTest.rerankerMovesTheChunkThatCoversTheQuestionAboveHigherRankedNoise` | a candidate covering the question's terms moves above higher-ranked noise; weight 0 keeps the order; 20 candidates fetched, `topK` kept |
 | Cache isolation and invalidation | `AnswerCacheTest`, `PolicyRagIT.repeatedQuestionIsCachedPerAudienceSet` | different audience sets never share an entry; cleared after ingest/delete; stale write blocked |
 | Whole pipeline quality | `PolicyRagIT.evaluationSetPassesWithZeroAccessViolations` | 16 cases, 0 access violations, hit rate and abstention accuracy >= 0.9 |
 

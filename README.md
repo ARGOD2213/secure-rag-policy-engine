@@ -45,6 +45,7 @@ flowchart LR
     RS -- "vector search<br/>audience IN (...)" --> DB[("PostgreSQL<br/>vector_store + policy_document")]
     RS --> KS[KeywordSearch] -- "full-text search<br/>audience IN (...)" --> DB
     RS --> HR[HybridRanker<br/>RRF merge]
+    RS --> RR[Reranker<br/>term-overlap re-score]
     AS -- "PromptFactory<br/>JSON schema" --> LLM[LLM<br/>OpenAI / Ollama]
     ADM[Admin] -- "POST /api/documents" --> DC[DocumentController]
     DC --> ING["DocumentIngestionService<br/>Tika -> chunk -> embed"]
@@ -68,8 +69,9 @@ flowchart LR
 - **`rag/AnswerService`** – The pipeline: cache lookup, daily token budget, injection check on the question,
   retrieval, "not found" without the model when nothing is visible, sanitizing chunks, model call with structured
   output, leak check, citation verification.
-- **`rag/RetrievalService`, `KeywordSearch`, `HybridRanker`** – Hybrid retrieval: vector search (meaning) +
-  full-text search (exact words), both filtered by audience **inside SQL**, merged with Reciprocal Rank Fusion.
+- **`rag/RetrievalService`, `KeywordSearch`, `HybridRanker`, `Reranker`** – Hybrid retrieval: vector search (meaning) +
+  full-text search (exact words), both filtered by audience **inside SQL**, merged with Reciprocal Rank Fusion, then
+  re-ranked by how many of the question's key terms each chunk contains (20 candidates in, `topK` out).
 - **`rag/PromptInjectionGuard`, `PromptFactory`** – Defends against instructions hidden in questions or documents,
   and builds the grounding prompt with numbered sources `S1..Sn`.
 - **`rag/AnswerCache`, `web/DailyTokenBudget`** – Cost controls: cache answers per question + audience set; cap
@@ -118,6 +120,8 @@ src/main/java/io/github/argod2213/policyrag
 │   ├── RetrievalService.java          hybrid retrieval with the audience filter
 │   ├── KeywordSearch.java             PostgreSQL full-text search + GIN index creation
 │   ├── HybridRanker.java              Reciprocal Rank Fusion merge
+│   ├── Reranker.java                  second pass: rank position + question-term overlap, keeps topK
+│   ├── KeyTerms.java                  lower-case words minus filler words (used by Reranker)
 │   ├── PromptInjectionGuard.java      detection rules, redaction, escaping, leak check
 │   ├── PromptFactory.java             system prompt + user prompt with <source id="S1"> blocks
 │   ├── AnswerCache.java               in-memory cache keyed by question + audiences + topK
@@ -306,8 +310,9 @@ Response:
 6. **Question guard:** `PromptInjectionGuard.scan()`; an override attempt ("ignore all previous instructions") gets
    a refusal answer with a warning. No retrieval, no model call.
 7. **Retrieval:** `RetrievalService.retrieve()` runs the pgvector search (`VectorStore.similaritySearch`, filter from
-   `AccessPolicy.filterFor()`) and `KeywordSearch.search()` (SQL with `audience IN (...)`), merges with
-   `HybridRanker.fuse()`, re-checks each chunk with `AccessPolicy.canSee()`, labels them `S1..Sn`.
+   `AccessPolicy.filterFor()`) and `KeywordSearch.search()` (SQL with `audience IN (...)`), 20 candidates each, merges
+   with `HybridRanker.fuse()`, re-ranks with `Reranker.rerank()` (`0.5 x rank position + 0.5 x question-term overlap`)
+   and keeps `topK`, re-checks each chunk with `AccessPolicy.canSee()`, labels them `S1..Sn`.
 8. **Abstain:** no chunks -> "I couldn't find this in the policy documents you have access to." **without a model call.**
 9. **Sanitize sources:** `PromptInjectionGuard.sanitize()` redacts instruction-like sentences and escapes `<` `>`.
 10. **Model call:** `AnswerService.callModel()` sends `PromptFactory.systemPrompt()` + `PromptFactory.userPrompt()`
@@ -616,6 +621,7 @@ secret must be at least 32 characters). Main env vars:
 | `DEMO_PASSWORD` / `ADMIN_PASSWORD` | `password` | Demo user passwords |
 | `RAG_SIMILARITY_THRESHOLD` | `0.3` | Minimum cosine similarity for vector hits |
 | `RAG_HYBRID_SEARCH` | `true` | Add full-text search + RRF |
+| `RAG_RERANK` | `true` | Re-rank 20 candidates by question-term overlap, keep top-k (`app.rag.rerank.*`) |
 | `GUARD_BLOCK_QUESTIONS` | `true` | Refuse injection-looking questions |
 | `ASK_RATE_LIMIT_PER_MINUTE` | `30` | Requests per minute per user |
 | `DAILY_TOKEN_BUDGET_PER_USER` | `200000` | Model tokens per user per UTC day |
@@ -653,12 +659,12 @@ mvn verify     # unit + slice tests, Testcontainers integration tests, eval set,
 ```
 Docker must be running. No API keys needed: tests use offline stand-in models (`ExtractiveChatModel`,
 `HashingEmbeddingModel`, see [RAG guide section 19](docs/RAG-GUIDE.md#19-how-the-models-were-tested)).
-Current result: 117 unit/slice tests + 28 integration tests, 0 failures.
+Current result: 124 unit/slice tests + 28 integration tests, 0 failures.
 
 | Claim | Proved by |
 |---|---|
 | Roles -> audiences; filter fails closed | `AccessPolicyTest` |
-| Retrieval sends the audience filter and `2 x topK` to pgvector; the Java re-check drops a chunk a broken query would leak; S1..Sn labels | `RetrievalServiceTest` |
+| Retrieval sends the audience filter and the candidate count (20 with re-ranking, `2 x topK` without) to pgvector; the Java re-check drops a chunk a broken query would leak; S1..Sn labels | `RetrievalServiceTest` |
 | No chunk outside the caller's audiences is ever retrieved (vector and keyword paths) | `PolicyRagIT.retrievalNeverReturnsChunksOutsideCallersAudiences` |
 | The audience filter runs **inside SQL** (not only the Java re-check): pgvector query and full-text query | `PolicyRagIT.vectorHalfAppliesTheAudienceFilterInsideThePgvectorQuery`, `PolicyRagIT.keywordHalfOfHybridSearchAppliesTheAudienceFilterInSql` |
 | Employee cannot learn HR facts; HR can | `PolicyRagIT.employeeCannotLearnHrOnlyFacts`, `PolicyRagIT.hrUserCanAnswerTheSameQuestion` |
@@ -668,6 +674,7 @@ Current result: 117 unit/slice tests + 28 integration tests, 0 failures.
 | No false positives on real policy text | `PromptInjectionGuardTest.noSeedDocumentOrEvalQuestionIsFlagged` |
 | Model down -> 503; bad JSON -> fail closed; leaks withheld; failures not cached | `AnswerServiceFailureTest` |
 | RRF ordering | `HybridRankerTest` |
+| Re-ranking moves the chunk that covers the question up; weight 0 keeps the order | `RerankerTest`, `RetrievalServiceTest.rerankerMovesTheChunkThatCoversTheQuestionAboveHigherRankedNoise` |
 | Cache isolation by audience, TTL, LRU bound, stale-write race | `AnswerCacheTest`, `PolicyRagIT.repeatedQuestionIsCachedPerAudienceSet` |
 | Rate limit bursts/refill/per user; 429 + Retry-After | `RateLimiterTest`, `AskRateLimitWebMvcTest` |
 | Daily token budget: charge, reset, per user, concurrent counting, cached answers still served | `DailyTokenBudgetTest`, `AnswerServiceTokenBudgetTest`, `AskRateLimitWebMvcTest.exhaustedDailyTokenBudgetGets429WithRetryAfterUntilMidnight` |
@@ -696,6 +703,7 @@ the JaCoCo report.
 | **HNSW** | The graph index pgvector uses to find nearest embeddings fast (approximate) |
 | **Top-K** | How many chunks are retrieved per question (default 5, max 10) |
 | **Hybrid search / RRF** | Vector search + keyword search, merged by rank position (Reciprocal Rank Fusion) |
+| **Re-ranking** | A second pass over more candidates (20) that keeps the best top-K; here by question-term overlap |
 | **Audience** | Who a document is for (PUBLIC, EMPLOYEE, HR, FINANCE, LEGAL); roles unlock audiences |
 | **Push-down filter** | The access condition runs inside the SQL query, so restricted rows never leave the database |
 | **Defense in depth** | A second check (`AccessPolicy.canSee()`) in case the first one is ever misconfigured |
@@ -721,7 +729,8 @@ the JaCoCo report.
 - **Token budget is a soft cap.** The cost of a call is known only after it, so the call that crosses the limit is
   allowed. A call whose output could not be parsed is charged an estimate from the prompt size (the provider's
   numbers are lost with the reply). Eval runs are not charged.
-- **No re-ranking model** (cross-encoder / LLM re-ranker). Ordering is RRF over vector + keyword ranks.
+- **Re-ranking is lexical** (`Reranker`: rank position + question-term overlap), not a cross-encoder or LLM
+  re-ranker; it matches words, not meaning, and does no MMR / near-duplicate removal.
 - **No chunk overlap**, no heading-aware splitting; one audience per document (no per-user ACLs).
 - **Pattern-based injection detection** will miss some paraphrases and other languages; the architectural layers
   (SQL filter, citation verification) do not depend on it.

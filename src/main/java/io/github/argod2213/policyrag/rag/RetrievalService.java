@@ -22,6 +22,7 @@ import java.util.Set;
  *   <li>Vector search in pgvector (cosine similarity, HNSW index) with {@code audience IN (...)} in SQL.</li>
  *   <li>Keyword search in PostgreSQL full-text ({@link KeywordSearch}) with the same audience filter.</li>
  *   <li>Merge both lists with Reciprocal Rank Fusion ({@link HybridRanker}).</li>
+ *   <li>Re-rank the candidates by question-term overlap and keep topK ({@link Reranker}).</li>
  *   <li>Re-check every chunk's audience in Java (defense in depth) and label it S1, S2, ...</li>
  * </ol>
  * Because the filter runs inside both SQL queries, restricted chunks never even reach the
@@ -48,11 +49,7 @@ public class RetrievalService {
     public List<RetrievedChunk> retrieve(String question, Integer requestedTopK, Set<Audience> visible) {
         int topK = effectiveTopK(requestedTopK);
 
-        // With hybrid search on, fetch more candidates from each side and let RRF pick the best topK.
-        int candidates = topK;
-        if (config.hybridSearch()) {
-            candidates = topK * 2;
-        }
+        int candidates = candidateCount(topK);
 
         SearchRequest vectorRequest = SearchRequest.builder()
                 .query(question)
@@ -64,9 +61,18 @@ public class RetrievalService {
                 .build();
         List<Document> hits = vectorStore.similaritySearch(vectorRequest);
 
+        boolean rerank = config.rerank().enabled();
         if (config.hybridSearch()) {
             List<Document> keywordHits = keywordSearch.search(question, visible, candidates);
-            hits = HybridRanker.fuse(hits, keywordHits, config.rrfK(), topK);
+            // With re-ranking on, RRF keeps all candidates and the re-ranker picks the final topK.
+            int keepAfterFusion = topK;
+            if (rerank) {
+                keepAfterFusion = candidates;
+            }
+            hits = HybridRanker.fuse(hits, keywordHits, config.rrfK(), keepAfterFusion);
+        }
+        if (rerank) {
+            hits = Reranker.rerank(question, hits, config.rerank().lexicalWeight(), topK);
         }
 
         List<RetrievedChunk> chunks = new ArrayList<>(hits.size());
@@ -80,6 +86,21 @@ public class RetrievalService {
             chunks.add(toRetrievedChunk(sourceId, hit));
         }
         return chunks;
+    }
+
+    /**
+     * How many chunks each search fetches. Re-ranking on: {@code app.rag.rerank.candidates} (20),
+     * so the re-ranker has a wider pool to choose from. Otherwise 2 x topK with hybrid search (RRF
+     * picks the best topK), or exactly topK for plain vector search. Never fewer than topK.
+     */
+    int candidateCount(int topK) {
+        if (config.rerank().enabled()) {
+            return Math.max(config.rerank().candidates(), topK);
+        }
+        if (config.hybridSearch()) {
+            return topK * 2;
+        }
+        return topK;
     }
 
     /** Requested topK, or the default when not given, never more than the configured maximum. */

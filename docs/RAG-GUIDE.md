@@ -383,7 +383,8 @@ repo.
 
 ## 20. Observability
 
-- **Logs** (SLF4J): blocked questions and redacted sources (WARN), dropped citations (INFO), access-filter bypass (ERROR),
+- **Logs** (SLF4J): one INFO line per uncached answer from `AnswerService.answerAndChargeUser()` (user, audiences,
+  retrieved chunks, grounded, citations, model tokens, warning count; no question text), blocked questions and redacted sources (WARN), dropped citations (INFO), access-filter bypass (ERROR),
   model failures (ERROR), ingestion summaries (INFO).
 - **Response fields:** `grounded`, `confidence`, `retrievedChunks`, `warnings` explain each answer to the client.
 - **Actuator:** `/actuator/health` (liveness/readiness) and `/actuator/info` are public; `/actuator/metrics` is ADMIN only. Spring AI's chat,

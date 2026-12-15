@@ -447,7 +447,8 @@ Token counts come from the provider's reported usage (prompt + completion); if t
 estimate of 4 characters per token is used. Both limits are in memory and per instance (see section 8).
 
 ### Logging and audit
-SLF4J logs: blocked questions and redacted sources (WARN), dropped citations (INFO), access-filter bypass (ERROR),
+SLF4J logs: one INFO line per uncached answer (user, audiences, retrieved chunks, grounded, citations, model tokens,
+warning count; the question text is not logged), blocked questions and redacted sources (WARN), dropped citations (INFO), access-filter bypass (ERROR),
 model failures (ERROR), each ingestion (INFO). `policy_document.created_by/created_at` record who uploaded what.
 Spring AI's Micrometer observation auto-configuration is on the classpath, so chat, embedding and vector-store calls
 are observed and visible through `/actuator/metrics` (not separately tested here). There is no separate audit table.

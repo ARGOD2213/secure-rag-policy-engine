@@ -94,7 +94,13 @@ public class AnswerService {
         if (userName != null) {
             tokenBudget.record(userName, result.modelTokens());
         }
-        return result.response();
+        // One line per answered (uncached) question, to follow the pipeline when debugging.
+        // The question text is not logged: it may contain personal data.
+        AnswerResponse response = result.response();
+        log.info("Answered for user={} audiences={} retrievedChunks={} grounded={} citations={} modelTokens={} warnings={}",
+                userName, visible, result.retrieved().size(), response.grounded(), response.citations().size(),
+                result.modelTokens(), response.warnings().size());
+        return response;
     }
 
     /**

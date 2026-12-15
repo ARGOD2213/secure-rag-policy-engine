@@ -30,7 +30,8 @@ import java.util.regex.Pattern;
  *   <li>sanitize the chunks (redact instruction-like sentences, escape markup);</li>
  *   <li>call the model and parse its structured {@link LlmAnswer};</li>
  *   <li>withhold answers that leak the system prompt;</li>
- *   <li>verify citations against the chunks this caller actually got.</li>
+ *   <li>verify citations against the chunks this caller actually got;</li>
+ *   <li>check that each answer sentence shares enough key terms with a cited chunk (faithfulness).</li>
  * </ol>
  */
 @Service
@@ -97,9 +98,10 @@ public class AnswerService {
         // One line per answered (uncached) question, to follow the pipeline when debugging.
         // The question text is not logged: it may contain personal data.
         AnswerResponse response = result.response();
-        log.info("Answered for user={} audiences={} retrievedChunks={} grounded={} citations={} modelTokens={} warnings={}",
+        log.info("Answered for user={} audiences={} retrievedChunks={} grounded={} citations={} faithfulness={} "
+                        + "modelTokens={} warnings={}",
                 userName, visible, result.retrieved().size(), response.grounded(), response.citations().size(),
-                result.modelTokens(), response.warnings().size());
+                response.faithfulness(), result.modelTokens(), response.warnings().size());
         return response;
     }
 
@@ -304,7 +306,23 @@ public class AnswerService {
         } else {
             answerText = stripUnverifiedMarkers(llm.answer(), verifiedIds);
         }
-        return new AnswerResponse(question, answerText, grounded, confidence, citations, chunks.size(), allWarnings);
+        if (!grounded) {
+            return new AnswerResponse(question, answerText, false, confidence, citations, chunks.size(), allWarnings);
+        }
+
+        // Step 8: faithfulness. A verified citation proves the source exists, not that it says what
+        // the sentence says; this flags sentences no cited chunk backs. It reports, it does not block.
+        List<RetrievedChunk> citedChunks = new ArrayList<>();
+        for (String id : verifiedIds) {
+            citedChunks.add(chunksById.get(id));
+        }
+        FaithfulnessCheck.Result faithfulness =
+                FaithfulnessCheck.check(answerText, citedChunks, config.faithfulnessMinOverlap());
+        if (faithfulness.unsupportedSentences() > 0) {
+            log.info("{} answer sentence(s) not backed by a cited source", faithfulness.unsupportedSentences());
+        }
+        return new AnswerResponse(question, answerText, true, confidence, citations, chunks.size(), allWarnings,
+                faithfulness.score(), faithfulness.unsupportedSentences());
     }
 
     private AnswerResponse.Citation toCitation(RetrievedChunk chunk) {

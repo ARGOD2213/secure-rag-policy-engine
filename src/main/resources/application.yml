@@ -117,6 +117,8 @@ app:
       enabled: ${RAG_RERANK:true}
       candidates: 20
       lexical-weight: 0.5
+    # FaithfulnessCheck: a sentence counts as supported when a cited chunk holds this share of its key terms
+    faithfulness-min-overlap: 0.5
   guard:
     # Refuse questions that match prompt-injection rules before retrieval or any model call
     block-suspicious-questions: ${GUARD_BLOCK_QUESTIONS:true}

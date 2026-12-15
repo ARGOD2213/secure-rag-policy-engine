@@ -98,6 +98,14 @@ the retrieved set for this request, removes inline `[Sx]` markers for any other 
 the answer "not found" if it claimed to be answerable but no valid citation is left. Citations are then enriched
 from server-side data (title, document id, chunk index, score, snippet), never from model text.
 
+**A citation is valid, but does the cited chunk actually say what the sentence says?**
+`FaithfulnessCheck.check()` (end of `AnswerService.verify()`, grounded answers only) splits the answer into sentences
+and marks a sentence supported when one cited chunk contains at least half of its key terms
+(`app.rag.faithfulness-min-overlap`). The response gets `faithfulness` (supported / checked, `null` when not grounded)
+and `unsupportedSentences`. It flags, it does not block: the client decides what to show. Why not an LLM judge: a
+second model call per answer, more cost and latency, not deterministic. Weakness: word overlap misses a flipped
+meaning ("may not" vs "may"). Proof: `FaithfulnessCheckTest.inventedSentenceFromTheModelIsCountedButTheAnswerIsStillReturned`.
+
 **What if the model returns something that isn't valid JSON?**
 `AnswerService` treats a parse failure as "not found" with a warning (fail closed) and does not cache it. A provider
 error (timeout, 5xx, quota) is different: it becomes `ModelUnavailableException`, mapped to 503 with `Retry-After`,
@@ -223,8 +231,9 @@ when violations are 0 and hit rate and abstention accuracy are at least 0.8 (con
 **Where does it run?**
 In CI on every push, with the offline stand-in models, inside `PolicyRagIT`. The test asserts 16 cases, zero
 violations per case, and at least 0.9 hit rate and abstention accuracy, and writes `target/eval-report.json`, which
-CI uploads. Against real models, `POST /api/eval/run` (ADMIN) produces the same report. Keyword coverage is a cheap
-proxy for answer quality; an LLM-as-judge faithfulness score would be the next metric to add.
+CI uploads. Against real models, `POST /api/eval/run` (ADMIN) produces the same report. Keyword coverage and the
+lexical faithfulness check (`unsupportedSentences`, summed over all cases, 0 with the stand-in model) are cheap
+proxies for answer quality; an LLM-as-judge score would be the next metric to add.
 
 ---
 

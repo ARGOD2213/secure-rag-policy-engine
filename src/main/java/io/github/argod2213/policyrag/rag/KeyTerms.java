@@ -20,7 +20,7 @@ final class KeyTerms {
             "does", "can", "could", "would", "should", "will", "how", "what", "which", "who", "whom", "when",
             "where", "why", "many", "much", "may", "per", "that", "this", "these", "those", "from", "into", "than",
             "there", "their", "they", "them", "any", "all", "get", "about", "up", "not", "no", "have", "has", "had",
-            "so", "such", "also", "only", "each", "other", "more", "most");
+            "so", "such", "also", "only", "each", "other", "more", "most", "yes");
 
     private KeyTerms() {
     }

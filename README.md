@@ -121,7 +121,8 @@ src/main/java/io/github/argod2213/policyrag
 │   ├── KeywordSearch.java             PostgreSQL full-text search + GIN index creation
 │   ├── HybridRanker.java              Reciprocal Rank Fusion merge
 │   ├── Reranker.java                  second pass: rank position + question-term overlap, keeps topK
-│   ├── KeyTerms.java                  lower-case words minus filler words (used by Reranker)
+│   ├── KeyTerms.java                  lower-case words minus filler words (Reranker, FaithfulnessCheck)
+│   ├── FaithfulnessCheck.java         is each answer sentence backed by a cited chunk? (word overlap)
 │   ├── PromptInjectionGuard.java      detection rules, redaction, escaping, leak check
 │   ├── PromptFactory.java             system prompt + user prompt with <source id="S1"> blocks
 │   ├── AnswerCache.java               in-memory cache keyed by question + audiences + topK
@@ -294,7 +295,9 @@ Response:
   "citations": [ { "sourceId": "S1", "documentId": "6f0c...", "title": "Remote Work Policy",
                    "chunkIndex": 0, "score": 0.71, "snippet": "# Remote Work Policy ..." } ],
   "retrievedChunks": 5,
-  "warnings": []
+  "warnings": [],
+  "faithfulness": 1.0,
+  "unsupportedSentences": 0
 }
 ```
 (Example shape; wording depends on the model.)
@@ -320,6 +323,9 @@ Response:
 11. **Leak check:** `PromptInjectionGuard.leaksSystemPrompt()`; an answer repeating the rules is withheld.
 12. **Citation check:** `AnswerService.verify()` keeps only cited ids that were retrieved, removes other `[Sx]`
     markers (`stripUnverifiedMarkers()`), downgrades "answerable but no valid citation" to "not found".
+    **Faithfulness:** for a grounded answer, `FaithfulnessCheck.check()` counts sentences where no cited chunk holds at
+    least half of the sentence's key terms -> `unsupportedSentences` and `faithfulness` (0..1; `null` when not
+    grounded). It only reports: the answer is still returned.
 13. **Charge tokens:** `DailyTokenBudget.record(user, tokens)`; the answer is cached if it has no warnings.
 
 **Interview angles**
@@ -338,6 +344,8 @@ Response:
 - *Caching:* see step 4; cleared after every ingest/delete commit (section 7).
 - *Security:* 401 without a valid token; restricted chunks never leave the database; even a hijacked model cannot
   cite a document that was not retrieved for this caller.
+- *Hallucination:* "not found" without a model call when nothing is retrieved, citation verification, and the
+  faithfulness fields flag sentences that no cited chunk backs (word overlap, not an LLM judge).
 
 ### 5.5 `GET /api/documents` – list documents I can see
 
@@ -407,7 +415,7 @@ Response: `204 No Content`; unknown id -> `404`.
 ### 5.8 `POST /api/eval/run` – evaluate the RAG pipeline (ADMIN)
 
 Response: `EvalReport` with `cases`, `retrievalHitRate`, `citationAccuracy`, `keywordCoverage`,
-`abstentionAccuracy`, `accessViolations`, `passed` and per-case `results`.
+`abstentionAccuracy`, `accessViolations`, `unsupportedSentences` (faithfulness check, reported only), `passed` and per-case `results`.
 
 **Flow:** `EvalController.run()` -> `EvalService.run()` -> `EvalService.loadCases()` (`eval/eval-set.json`) ->
 for each case `AccessPolicy.visibleAudiences(case.roles)` -> `AnswerService.answerWithContext()` (uncached) -> metrics.
@@ -662,7 +670,7 @@ mvn verify     # unit + slice tests, Testcontainers integration tests, eval set,
 ```
 Docker must be running. No API keys needed: tests use offline stand-in models (`ExtractiveChatModel`,
 `HashingEmbeddingModel`, see [RAG guide section 19](docs/RAG-GUIDE.md#19-how-the-models-were-tested)).
-Current result: 128 unit/slice tests + 28 integration tests, 0 failures.
+Current result: 134 unit/slice tests + 28 integration tests, 0 failures.
 
 | Claim | Proved by |
 |---|---|
@@ -677,6 +685,7 @@ Current result: 128 unit/slice tests + 28 integration tests, 0 failures.
 | No false positives on real policy text | `PromptInjectionGuardTest.noSeedDocumentOrEvalQuestionIsFlagged` |
 | Model down -> 503; bad JSON -> fail closed; leaks withheld; failures not cached | `AnswerServiceFailureTest` |
 | RRF ordering | `HybridRankerTest` |
+| Faithfulness: invented sentence counted, stand-in model answer scores 1.0, fields in the JSON | `FaithfulnessCheckTest`, `PolicyRagIT.hrUserCanAnswerTheSameQuestion` |
 | Chunk overlap: last N words of the previous chunk, same metadata, short docs stay one chunk | `DocumentChunkingTest` |
 | Re-ranking moves the chunk that covers the question up; weight 0 keeps the order | `RerankerTest`, `RetrievalServiceTest.rerankerMovesTheChunkThatCoversTheQuestionAboveHigherRankedNoise` |
 | Cache isolation by audience, TTL, LRU bound, stale-write race | `AnswerCacheTest`, `PolicyRagIT.repeatedQuestionIsCachedPerAudienceSet` |
@@ -713,6 +722,7 @@ the JaCoCo report.
 | **Push-down filter** | The access condition runs inside the SQL query, so restricted rows never leave the database |
 | **Defense in depth** | A second check (`AccessPolicy.canSee()`) in case the first one is ever misconfigured |
 | **Grounded** | The answer has at least one verified citation |
+| **Faithfulness** | Share of answer sentences whose key words appear in a cited chunk (`faithfulness`, `unsupportedSentences`) |
 | **Abstain** | Answer "not found" instead of guessing |
 | **Prompt injection** | Text (in a question or a document) that tries to give the model new instructions |
 | **Structured output** | The model must reply in a fixed JSON schema (`LlmAnswer`) that the server parses |
@@ -748,7 +758,9 @@ the JaCoCo report.
 - **Filtered HNSW search:** pgvector applies the `audience` filter to the candidates the HNSW index returns; with a very
   restrictive filter and a large corpus this can return fewer than `topK` chunks (pgvector iterative scans or
   per-audience partial indexes would fix it; not configured).
-- **Answer quality metric** is keyword coverage, a cheap proxy; there is no LLM-as-judge faithfulness score.
+- **Answer quality metrics** are cheap proxies: keyword coverage, and a lexical faithfulness check
+  (`FaithfulnessCheck`: word overlap between each sentence and its cited chunks). No LLM-as-judge; a sentence that
+  reuses the source's words with the opposite meaning still passes. It flags, it does not block.
 
 ## License
 

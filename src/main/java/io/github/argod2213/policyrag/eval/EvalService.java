@@ -78,6 +78,7 @@ public class EvalService {
         int citationHits = 0;
         int correctAbstentions = 0;
         int accessViolations = 0;
+        int unsupportedSentences = 0;
         double keywordCoverageSum = 0.0;
         for (EvalReport.CaseResult result : results) {
             if (result.retrievalHit()) {
@@ -90,6 +91,7 @@ public class EvalService {
                 correctAbstentions++;
             }
             accessViolations += result.accessViolations();
+            unsupportedSentences += result.unsupportedSentences();
             keywordCoverageSum += result.keywordCoverage();
         }
 
@@ -107,7 +109,7 @@ public class EvalService {
                 && abstentionAccuracy >= minAbstentionAccuracy;
 
         return new EvalReport(cases.size(), round(retrievalHitRate), round(citationAccuracy), round(keywordCoverage),
-                round(abstentionAccuracy), accessViolations, passed, results);
+                round(abstentionAccuracy), accessViolations, unsupportedSentences, passed, results);
     }
 
     /** Runs one case through the uncached pipeline and scores it. */
@@ -150,7 +152,8 @@ public class EvalService {
         double coverage = keywordCoverage(evalCase, response);
 
         return new EvalReport.CaseResult(evalCase.id(), evalCase.question(), evalCase.roles(), retrievalHit,
-                citationHit, round(coverage), abstentionCorrect, violations, response.grounded(), response.answer());
+                citationHit, round(coverage), abstentionCorrect, violations, response.grounded(), response.answer(),
+                response.unsupportedSentences());
     }
 
     /** Share of the expected facts (e.g. "$500", "16 weeks") that appear in the answer, case-insensitive. */

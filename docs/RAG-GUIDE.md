@@ -55,7 +55,7 @@ flowchart TD
     J -- "not valid JSON" --> X6["'not found' + warning (fail closed)"]
     J --> K{"leaksSystemPrompt()?"}
     K -- yes --> X7["answer withheld"]
-    K -- no --> L["AnswerService.verify()<br/>keep only retrieved source ids"]
+    K -- no --> L["AnswerService.verify()<br/>keep only retrieved source ids<br/>FaithfulnessCheck.check() on grounded answers"]
     L --> M["DailyTokenBudget.record()<br/>cache if no warnings<br/>return AnswerResponse"]
 ```
 
@@ -292,10 +292,40 @@ Layers that stop made-up answers:
 - **`answerable=false`** from the model is passed through as `grounded=false`.
 - **Citation verification** downgrades uncited answers (section 12).
 - **Fail closed** on unparseable output (section 11).
+- **Faithfulness check** flags answer sentences that no cited chunk backs (below).
 
 `grounded` and `confidence` in the response tell the client how much to trust the answer (confidence is forced to LOW
-when not grounded). **Not implemented:** a separate faithfulness check (e.g. an LLM judge comparing each sentence with
-its cited chunk).
+when not grounded).
+
+### Faithfulness check (implemented)
+
+**What:** citation verification proves a cited source exists and was retrieved for this caller; it does not prove the
+sentence says what the source says. The faithfulness check compares each answer sentence with the chunks it cites.
+
+**Here:** `rag/FaithfulnessCheck.check()`, called at the end of `AnswerService.verify()` for grounded answers only.
+1. Remove inline `[Sx]` markers and split the answer into sentences (`.` `!` `?` or a newline).
+2. For each sentence take its key terms (`KeyTerms.of()`: lower-case words without filler words, plurals stripped,
+   amounts like `$500` kept). A sentence with no key terms ("Yes.") is not checked.
+3. A sentence is **supported** when at least one cited chunk contains at least 50% of its key terms
+   (`app.rag.faithfulness-min-overlap` = 0.5).
+4. `faithfulness = supported sentences / checked sentences`, `unsupportedSentences` = the rest.
+
+**API:** two new fields on `AnswerResponse`: `faithfulness` (0..1, `null` when there is no grounded answer to check:
+not found, blocked, withheld) and `unsupportedSentences` (0 when not checked). Existing fields are unchanged, so old
+clients keep working (JSON clients ignore the new fields; Java callers keep the old 7-argument constructor). It
+**reports, it does not block**: the answer is still returned and no warning is added, so the client decides (for
+example show "check the source" when `unsupportedSentences > 0`). One INFO log line is written when a sentence is
+unsupported. The eval report sums `unsupportedSentences` over all cases.
+
+**Why word overlap and not an LLM judge:** no second model call per answer (no extra cost or latency), deterministic,
+explainable. Limit: it checks words, not meaning; a sentence that reuses the source's words but flips them ("may not"
+vs "may") still passes, and a correct paraphrase with different words can be flagged.
+
+**Tests:** `FaithfulnessCheckTest` (`sentenceCopiedFromTheCitedChunkIsSupported`,
+`sentenceWithFactsNoCitedChunkContainsIsFlagged`, `extractiveStandInModelAnswerIsFullyFaithful` with
+`ExtractiveChatModel`, `inventedSentenceFromTheModelIsCountedButTheAnswerIsStillReturned`,
+`answerThatIsNotGroundedHasNoFaithfulnessScore`), `PolicyRagIT.hrUserCanAnswerTheSameQuestion` (fields in the JSON
+response) and `PolicyRagIT.evaluationSetPassesWithZeroAccessViolations` (0 unsupported sentences over the eval set).
 
 ## 14. Prompt injection defense
 
@@ -394,6 +424,7 @@ real pipeline) with the case's audiences, then computes:
 | `citationAccuracy` | Did the right document survive citation verification? | cases where a citation's title equals `expectedTitle` / cases with an `expectedTitle` |
 | `keywordCoverage` | Does the answer contain the expected facts? | per case: expected keywords found in the answer (case-insensitive) / expected keywords; averaged over all cases (1.0 for cases that must abstain) |
 | `abstentionAccuracy` | Answered when it should, said "not found" when it should | cases where `grounded == answerable` / all cases |
+| `unsupportedSentences` | Answer sentences no cited chunk backs (`FaithfulnessCheck`, section 13) | sum of `AnswerResponse.unsupportedSentences()` over all cases; reported, not part of `passed` |
 | `accessViolations` | Retrieved chunks the caller may not see | count of retrieved chunks whose audience is not in the caller's audiences; **must be 0** |
 
 `passed` = `accessViolations == 0` and `retrievalHitRate >= 0.8` and `abstentionAccuracy >= 0.8`
@@ -415,7 +446,8 @@ a CI artifact). Against real models: `POST /api/eval/run` as ADMIN.
 Current numbers with the stand-in models: retrieval hit rate **1.0**, citation accuracy **0.917** (11/12), keyword
 coverage **0.938**, abstention accuracy **0.938** (15/16), access violations **0**.
 
-**Not implemented:** LLM-as-judge faithfulness / answer relevance scores, MRR / nDCG ranking metrics, a larger eval set.
+**Not implemented:** LLM-as-judge faithfulness / answer relevance scores (the faithfulness check is lexical), MRR /
+nDCG ranking metrics, a larger eval set.
 
 ## 19. How the models were tested
 
@@ -456,6 +488,7 @@ coverage **0.938**, abstention accuracy **0.938** (15/16), access violations **0
 | Model failures | `AnswerServiceFailureTest` | outage -> 503, non-JSON -> fail closed, prompt leak withheld, failures not cached |
 | Hybrid ranking (RRF) | `HybridRankerTest` | a chunk found by both searches ranks first; keyword-only hits fill free slots |
 | Chunk overlap | `DocumentChunkingTest` | every chunk after the first starts with the last N words of the previous one; metadata and chunk indexes unchanged; short documents stay one chunk |
+| Faithfulness check | `FaithfulnessCheckTest`, `PolicyRagIT.hrUserCanAnswerTheSameQuestion` | an invented sentence is counted as unsupported, the stand-in model's answer scores 1.0, ungrounded answers have no score, fields in the JSON |
 | Re-ranking | `RerankerTest`, `RetrievalServiceTest.rerankerMovesTheChunkThatCoversTheQuestionAboveHigherRankedNoise` | a candidate covering the question's terms moves above higher-ranked noise; weight 0 keeps the order; 20 candidates fetched, `topK` kept |
 | Cache isolation and invalidation | `AnswerCacheTest`, `PolicyRagIT.repeatedQuestionIsCachedPerAudienceSet` | different audience sets never share an entry; cleared after ingest/delete; stale write blocked |
 | Whole pipeline quality | `PolicyRagIT.evaluationSetPassesWithZeroAccessViolations` | 16 cases, 0 access violations, hit rate and abstention accuracy >= 0.9 |

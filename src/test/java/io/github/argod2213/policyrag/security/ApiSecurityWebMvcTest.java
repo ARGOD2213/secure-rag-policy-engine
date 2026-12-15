@@ -224,7 +224,7 @@ class ApiSecurityWebMvcTest {
     void adminCanIngestAndRunEval() throws Exception {
         when(ingestion.ingest(any())).thenReturn(new PolicyDocument(UUID.randomUUID(), "t", Audience.PUBLIC, "t.md",
                 "text/markdown", "0".repeat(64), 1, "admin", Instant.now()));
-        when(evalService.run()).thenReturn(new EvalReport(0, 1, 1, 1, 1, 0, true, List.of()));
+        when(evalService.run()).thenReturn(new EvalReport(0, 1, 1, 1, 1, 0, 0, true, List.of()));
         String admin = bearer("admin");
 
         mvc.perform(post("/api/documents/text").header(HttpHeaders.AUTHORIZATION, admin)

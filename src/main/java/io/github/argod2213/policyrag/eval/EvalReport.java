@@ -8,6 +8,7 @@ public record EvalReport(int cases,
                          double keywordCoverage,
                          double abstentionAccuracy,
                          int accessViolations,
+                         int unsupportedSentences,
                          boolean passed,
                          List<CaseResult> results) {
 
@@ -20,6 +21,7 @@ public record EvalReport(int cases,
                              boolean abstentionCorrect,
                              int accessViolations,
                              boolean grounded,
-                             String answer) {
+                             String answer,
+                             int unsupportedSentences) {
     }
 }

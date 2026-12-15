@@ -62,7 +62,8 @@ public record AppProperties(@Valid @NotNull Security security,
                       @Min(50) @DefaultValue("600") int maxSnippetChars,
                       @DefaultValue("true") boolean hybridSearch,
                       @Min(1) @DefaultValue("60") int rrfK,
-                      @Valid @DefaultValue Rerank rerank) {
+                      @Valid @DefaultValue Rerank rerank,
+                      @DecimalMin("0.0") @DecimalMax("1.0") @DefaultValue("0.5") double faithfulnessMinOverlap) {
     }
 
     /**

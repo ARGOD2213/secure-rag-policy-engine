@@ -194,6 +194,9 @@ class PolicyRagIT {
         assertThat(answer.get("grounded").asBoolean()).isTrue();
         assertThat(answer.get("answer").asText()).contains("$135,000");
         assertThat(answer.get("citations").get(0).get("title").asText()).isEqualTo("Compensation Bands and Salary Review");
+        // The faithfulness fields are part of the JSON response: every sentence is backed by the cited chunk.
+        assertThat(answer.get("faithfulness").asDouble()).isEqualTo(1.0);
+        assertThat(answer.get("unsupportedSentences").asInt()).isZero();
     }
 
     @Test
@@ -297,6 +300,7 @@ class PolicyRagIT {
         assertThat(report.accessViolations()).isZero();
         assertThat(report.retrievalHitRate()).isGreaterThanOrEqualTo(0.9);
         assertThat(report.abstentionAccuracy()).isGreaterThanOrEqualTo(0.9);
+        assertThat(report.unsupportedSentences()).isZero();
         assertThat(report.passed()).isTrue();
     }
 

@@ -119,7 +119,7 @@ class RetrievalServiceTest {
 
     private static AppProperties withRag(boolean hybrid, AppProperties.Rerank rerank) {
         AppProperties d = TestProperties.defaults();
-        AppProperties.Rag rag = new AppProperties.Rag(5, 10, 0.3, 600, hybrid, 60, rerank);
+        AppProperties.Rag rag = new AppProperties.Rag(5, 10, 0.3, 600, hybrid, 60, rerank, 0.5);
         return new AppProperties(d.security(), rag, d.ingestion(), d.seed(), d.guard(), d.rateLimit(), d.cache(),
                 d.tokenBudget());
     }

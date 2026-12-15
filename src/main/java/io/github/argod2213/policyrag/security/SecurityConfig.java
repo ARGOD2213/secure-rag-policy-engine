@@ -61,6 +61,9 @@ public class SecurityConfig {
                         // Metrics reveal usage patterns and internals: admins only.
                         .requestMatchers("/actuator/**").hasRole(AccessPolicy.ADMIN_ROLE)
                         .requestMatchers("/v3/api-docs/**", "/swagger-ui/**", "/swagger-ui.html").permitAll()
+                        // MCP endpoint for AI assistants: same Bearer JWT as the REST API. The tools then
+                        // apply the token's roles exactly like /api/ask (see PolicyDocsMcpTools).
+                        .requestMatchers("/mcp", "/mcp/**").authenticated()
                         .anyRequest().authenticated())
                 .oauth2ResourceServer(rs -> rs
                         .jwt(jwt -> jwt.jwtAuthenticationConverter(jwtAuthenticationConverter()))

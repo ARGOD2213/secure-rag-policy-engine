@@ -60,6 +60,19 @@ spring:
       embedding:
         options:
           model: ${OLLAMA_EMBEDDING_MODEL:nomic-embed-text}
+    mcp:
+      server:
+        # MCP server for AI assistants, at POST /mcp (see PolicyDocsMcpTools)
+        name: policydocs
+        version: 0.1.0
+        type: SYNC
+        # Stateless streamable HTTP: every MCP message is one POST /mcp that carries the caller's
+        # JWT, so the normal Spring Security filter checks it each time and no MCP session is kept.
+        protocol: STATELESS
+        instructions: Answers company policy questions from the documents the signed-in user may read.
+        # Tools are registered with plain Spring AI @Tool methods (McpToolsConfig), not @McpTool scanning
+        annotation-scanner:
+          enabled: false
     vectorstore:
       pgvector:
         initialize-schema: true

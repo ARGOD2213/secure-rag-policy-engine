@@ -6,6 +6,8 @@ import org.springframework.security.core.Authentication;
 import org.springframework.security.core.GrantedAuthority;
 import org.springframework.stereotype.Component;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Set;
 
 /** Resolves the caller's identity and visible audiences from the authenticated JWT. */
@@ -19,7 +21,11 @@ public class CurrentUser {
     }
 
     public Set<Audience> visibleAudiences(Authentication authentication) {
-        return accessPolicy.visibleAudiences(
-                authentication.getAuthorities().stream().map(GrantedAuthority::getAuthority).toList());
+        // Roles come only from the verified JWT (never from the request body), so a caller cannot widen them.
+        List<String> roles = new ArrayList<>();
+        for (GrantedAuthority authority : authentication.getAuthorities()) {
+            roles.add(authority.getAuthority());
+        }
+        return accessPolicy.visibleAudiences(roles);
     }
 }

@@ -33,6 +33,7 @@ import org.springframework.security.web.SecurityFilterChain;
 import javax.crypto.SecretKey;
 import javax.crypto.spec.SecretKeySpec;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -120,12 +121,18 @@ public class SecurityConfig {
      */
     @Bean
     UserDetailsService userDetailsService(AppProperties properties, PasswordEncoder encoder) {
-        List<UserDetails> users = properties.security().users().stream()
-                .map(u -> User.withUsername(u.username())
-                        .password(u.password().startsWith("{") ? u.password() : encoder.encode(u.password()))
-                        .roles(u.roles().toArray(String[]::new))
-                        .build())
-                .toList();
+        List<UserDetails> users = new ArrayList<>();
+        for (AppProperties.DemoUser demoUser : properties.security().users()) {
+            String password = demoUser.password();
+            if (!password.startsWith("{")) {
+                // Plain text in config: hash it now so only the BCrypt hash is kept in memory.
+                password = encoder.encode(password);
+            }
+            users.add(User.withUsername(demoUser.username())
+                    .password(password)
+                    .roles(demoUser.roles().toArray(new String[0]))
+                    .build());
+        }
         return new InMemoryUserDetailsManager(users);
     }
 }

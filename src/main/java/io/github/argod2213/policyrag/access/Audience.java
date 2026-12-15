@@ -1,6 +1,5 @@
 package io.github.argod2213.policyrag.access;
 
-import java.util.Arrays;
 import java.util.Locale;
 import java.util.Optional;
 
@@ -25,6 +24,11 @@ public enum Audience {
             return Optional.empty();
         }
         String normalized = value.trim().toUpperCase(Locale.ROOT);
-        return Arrays.stream(values()).filter(a -> a.name().equals(normalized)).findFirst();
+        for (Audience audience : values()) {
+            if (audience.name().equals(normalized)) {
+                return Optional.of(audience);
+            }
+        }
+        return Optional.empty();
     }
 }

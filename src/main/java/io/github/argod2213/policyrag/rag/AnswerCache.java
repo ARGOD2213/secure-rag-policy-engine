@@ -14,27 +14,33 @@ import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 
 /**
- * Small in-process cache of answers, so repeated questions (the same FAQ asked by many employees)
- * cost one retrieval and one model call instead of many.
+ * Small in-process cache of final answers, so the same FAQ asked by many employees costs one
+ * retrieval and one model call instead of many.
  *
- * <p><b>The key includes the caller's visible audiences.</b> Two users asking the same question
- * with different roles get different entries, so an HR user's cached answer can never be served
- * to an employee. The key is {@code normalized question | sorted audiences | topK}.
+ * <p><b>Security: the key includes the caller's visible audiences.</b> Key format:
+ * {@code normalized question | sorted audiences | topK}. Two users asking the same question with
+ * different roles get different entries, so an HR user's cached answer is never served to an
+ * employee.
  *
- * <p>Entries expire after a TTL and the least recently used entry is evicted past
- * {@code maxEntries}. Any ingest or delete clears the cache after the transaction commits. A
- * generation counter closes the race where a request that started before the change would put
- * a stale answer back after the clear.
+ * <p><b>Limits:</b> entries expire after a TTL (default 10 minutes) and, past {@code maxEntries},
+ * the least recently used entry is evicted.
  *
- * <p>This is per instance. With several instances the same key scheme would go into Redis, with
- * the TTL as the key expiry and a corpus version in the key instead of the in-memory counter.
+ * <p><b>Invalidation:</b> any ingest or delete publishes a {@link CorpusChangedEvent}; the whole
+ * cache is cleared after that transaction commits. A "generation" counter closes one race: a
+ * request that started before the change must not put its (now stale) answer back after the clear.
+ *
+ * <p><b>Thread safety:</b> every method that touches {@code entries} is {@code synchronized}. The
+ * slow part (retrieval + model call in {@code loader}) runs outside the lock, so requests do not
+ * wait on each other. Two identical requests at the same moment may both compute the answer; that
+ * is accepted (it wastes one model call, it never returns a wrong answer).
+ *
+ * <p>The cache is per instance. With several instances the same key would go into Redis, with the
+ * TTL as the key expiry and a corpus version number in the key instead of the generation counter.
  */
 @Component
 public class AnswerCache {
@@ -43,8 +49,12 @@ public class AnswerCache {
 
     private final AppProperties.AnswerCache config;
     private final Clock clock;
-    private final AtomicLong generation = new AtomicLong();
-    private final Map<String, Entry> entries;
+
+    /** Bumped on every clear. A load that started in an older generation must not be stored. */
+    private long generation = 0;
+
+    /** Guarded by {@code this}. Access-ordered, so the first entry is always the least recently used. */
+    private final LinkedHashMap<String, Entry> entries;
 
     @Autowired
     public AnswerCache(AppProperties properties) {
@@ -54,34 +64,37 @@ public class AnswerCache {
     AnswerCache(AppProperties properties, Clock clock) {
         this.config = properties.cache();
         this.clock = clock;
-        int max = config.maxEntries();
-        this.entries = new LinkedHashMap<>(16, 0.75f, true) {
-            @Override
-            protected boolean removeEldestEntry(Map.Entry<String, Entry> eldest) {
-                return size() > max;
-            }
-        };
+        // accessOrder = true: get() moves an entry to the end, so the head is the least recently used.
+        this.entries = new LinkedHashMap<>(16, 0.75f, true);
     }
 
-    /** Returns the cached answer for this key, or computes, stores and returns it. */
+    /** Returns the cached answer for this key, or runs {@code loader}, stores its answer and returns it. */
     public AnswerResponse get(String question, int topK, Set<Audience> visible, Supplier<AnswerResponse> loader) {
         if (!config.enabled()) {
             return loader.get();
         }
         String key = key(question, topK, visible);
-        Optional<AnswerResponse> hit = lookup(key);
-        if (hit.isPresent()) {
-            return hit.get();
+
+        AnswerResponse cached = lookup(key);
+        if (cached != null) {
+            return cached;
         }
-        long startedAt = generation.get();
-        AnswerResponse fresh = loader.get();
+
+        long generationAtStart = currentGeneration();
+        AnswerResponse fresh = loader.get();   // slow: retrieval + model call, outside the lock
+
         // Answers with security or quality warnings are not reused: they are rare and worth recomputing.
         if (fresh.warnings().isEmpty()) {
-            store(key, fresh, startedAt);
+            store(key, fresh, generationAtStart);
         }
         return fresh;
     }
 
+    /**
+     * Runs after the ingest/delete transaction commits (not before), so a request can never cache
+     * an answer built from data that was later rolled back. {@code fallbackExecution = true} also
+     * runs it when the event is published outside a transaction.
+     */
     @TransactionalEventListener(fallbackExecution = true)
     public void onCorpusChanged(CorpusChangedEvent event) {
         clear();
@@ -89,7 +102,7 @@ public class AnswerCache {
     }
 
     public synchronized void clear() {
-        generation.incrementAndGet();
+        generation = generation + 1;
         entries.clear();
     }
 
@@ -97,26 +110,43 @@ public class AnswerCache {
         return entries.size();
     }
 
+    /** Builds the cache key. Case and extra spaces in the question do not matter; audience order does not either. */
     static String key(String question, int topK, Set<Audience> visible) {
-        String normalized = question.strip().toLowerCase(Locale.ROOT).replaceAll("\\s+", " ");
-        return normalized + '|' + new TreeSet<>(visible) + '|' + topK;
+        String normalizedQuestion = question.strip().toLowerCase(Locale.ROOT).replaceAll("\\s+", " ");
+        Set<Audience> sortedAudiences = new TreeSet<>(visible);
+        return normalizedQuestion + '|' + sortedAudiences + '|' + topK;
     }
 
-    private synchronized Optional<AnswerResponse> lookup(String key) {
+    private synchronized long currentGeneration() {
+        return generation;
+    }
+
+    /** @return the cached answer, or {@code null} when there is none or it has expired */
+    private synchronized AnswerResponse lookup(String key) {
         Entry entry = entries.get(key);
         if (entry == null) {
-            return Optional.empty();
+            return null;
         }
         if (entry.expiresAt().isBefore(clock.instant())) {
             entries.remove(key);
-            return Optional.empty();
+            return null;
         }
-        return Optional.of(entry.response());
+        return entry.response();
     }
 
-    private synchronized void store(String key, AnswerResponse response, long startedAt) {
-        if (generation.get() == startedAt) {
-            entries.put(key, new Entry(response, clock.instant().plus(config.ttl())));
+    private synchronized void store(String key, AnswerResponse response, long generationAtStart) {
+        if (generation != generationAtStart) {
+            // The corpus changed while this answer was being computed; it may be stale, so drop it.
+            return;
+        }
+        entries.put(key, new Entry(response, clock.instant().plus(config.ttl())));
+        evictLeastRecentlyUsedIfFull();
+    }
+
+    private void evictLeastRecentlyUsedIfFull() {
+        while (entries.size() > config.maxEntries()) {
+            String oldestKey = entries.keySet().iterator().next();
+            entries.remove(oldestKey);
         }
     }
 

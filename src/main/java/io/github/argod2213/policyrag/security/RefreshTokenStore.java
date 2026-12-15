@@ -4,6 +4,7 @@ import org.springframework.stereotype.Component;
 
 import java.time.Clock;
 import java.time.Instant;
+import java.util.Iterator;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -37,7 +38,11 @@ public class RefreshTokenStore {
      */
     public boolean consume(String jti, Instant expiresAt) {
         purgeExpired();
-        return consumed.putIfAbsent(jti, expiresAt) == null;
+        // putIfAbsent is one atomic step: if two refresh calls with the same token arrive at the
+        // same moment, exactly one sees "no previous value" (first use) and the other sees the
+        // stored value (replay). A separate "check, then put" would let both through.
+        Instant previous = consumed.putIfAbsent(jti, expiresAt);
+        return previous == null;
     }
 
     public boolean isConsumed(String jti) {
@@ -48,8 +53,18 @@ public class RefreshTokenStore {
         return consumed.size();
     }
 
+    /**
+     * An expired refresh token is rejected by the JWT decoder anyway, so its id no longer needs to
+     * be remembered. Dropping it keeps the map from growing forever.
+     */
     private void purgeExpired() {
         Instant now = clock.instant();
-        consumed.values().removeIf(expiry -> expiry.isBefore(now));
+        Iterator<Map.Entry<String, Instant>> iterator = consumed.entrySet().iterator();
+        while (iterator.hasNext()) {
+            Instant expiresAt = iterator.next().getValue();
+            if (expiresAt.isBefore(now)) {
+                iterator.remove();
+            }
+        }
     }
 }

@@ -19,6 +19,8 @@ import org.springframework.stereotype.Service;
 import javax.crypto.SecretKey;
 import java.time.Clock;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
 
@@ -60,10 +62,15 @@ public class TokenService {
      * and the user's existence are re-checked against the user store.
      */
     public TokenResponse refresh(String refreshToken) {
+        // 1. Signature, expiry, issuer and token_use=refresh are checked by the decoder.
         Jwt jwt = decodeRefresh(refreshToken);
-        if (!store.consume(jwt.getId(), jwt.getExpiresAt())) {
+        // 2. Single use: mark the token id as consumed atomically. A replay (or a second concurrent
+        //    call with the same token) gets false here and is rejected.
+        boolean firstUse = store.consume(jwt.getId(), jwt.getExpiresAt());
+        if (!firstUse) {
             throw new BadCredentialsException("Refresh token was already used or revoked");
         }
+        // 3. Reload the user: a deleted or disabled user, or a role change, takes effect now.
         UserDetails user;
         try {
             user = users.loadUserByUsername(jwt.getSubject());
@@ -79,6 +86,7 @@ public class TokenService {
     /** Revokes a refresh token (logout). Already-issued access tokens stay valid until they expire. */
     public void revoke(String refreshToken) {
         Jwt jwt = decodeRefresh(refreshToken);
+        // Marking it consumed is the same as revoking it. Calling this twice is harmless (idempotent).
         store.consume(jwt.getId(), jwt.getExpiresAt());
     }
 
@@ -90,14 +98,32 @@ public class TokenService {
         }
     }
 
+    /** Issues a new access token (with roles) and a new refresh token (without roles) for the user. */
     public TokenResponse issue(UserDetails user) {
         Instant now = clock.instant();
-        List<String> roles = user.getAuthorities().stream()
-                .map(GrantedAuthority::getAuthority)
-                .map(a -> a.startsWith("ROLE_") ? a.substring(5) : a)
-                .sorted()
-                .toList();
-        JwtClaimsSet access = JwtClaimsSet.builder()
+        List<String> roles = roleNames(user);
+        JwtClaimsSet accessClaims = accessTokenClaims(user, roles, now);
+        JwtClaimsSet refreshClaims = refreshTokenClaims(user, now);
+        return new TokenResponse(encode(accessClaims), "Bearer", config.tokenTtl().toSeconds(),
+                encode(refreshClaims), config.refreshTokenTtl().toSeconds(), roles);
+    }
+
+    /** "ROLE_HR" -> "HR", sorted, so the token carries plain role names. */
+    private static List<String> roleNames(UserDetails user) {
+        List<String> roles = new ArrayList<>();
+        for (GrantedAuthority authority : user.getAuthorities()) {
+            String name = authority.getAuthority();
+            if (name.startsWith("ROLE_")) {
+                name = name.substring("ROLE_".length());
+            }
+            roles.add(name);
+        }
+        Collections.sort(roles);
+        return roles;
+    }
+
+    private JwtClaimsSet accessTokenClaims(UserDetails user, List<String> roles, Instant now) {
+        return JwtClaimsSet.builder()
                 .issuer(config.issuer())
                 .subject(user.getUsername())
                 .id(UUID.randomUUID().toString())
@@ -106,16 +132,18 @@ public class TokenService {
                 .claim(TOKEN_USE_CLAIM, ACCESS)
                 .claim(SecurityConfig.ROLES_CLAIM, roles)
                 .build();
-        JwtClaimsSet refresh = JwtClaimsSet.builder()
+    }
+
+    /** No roles on purpose: they are reloaded from the user store on every refresh. */
+    private JwtClaimsSet refreshTokenClaims(UserDetails user, Instant now) {
+        return JwtClaimsSet.builder()
                 .issuer(config.issuer())
                 .subject(user.getUsername())
-                .id(UUID.randomUUID().toString())
+                .id(UUID.randomUUID().toString())   // the jti that RefreshTokenStore remembers
                 .issuedAt(now)
                 .expiresAt(now.plus(config.refreshTokenTtl()))
                 .claim(TOKEN_USE_CLAIM, REFRESH)
                 .build();
-        return new TokenResponse(encode(access), "Bearer", config.tokenTtl().toSeconds(),
-                encode(refresh), config.refreshTokenTtl().toSeconds(), roles);
     }
 
     private String encode(JwtClaimsSet claims) {

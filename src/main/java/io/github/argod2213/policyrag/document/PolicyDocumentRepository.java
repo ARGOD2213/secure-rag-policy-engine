@@ -1,29 +1,24 @@
 package io.github.argod2213.policyrag.document;
 
 import io.github.argod2213.policyrag.access.Audience;
-import org.springframework.jdbc.core.RowMapper;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
 
+import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.Timestamp;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
+/**
+ * Plain SQL access to the {@code policy_document} catalogue table (one row per uploaded document).
+ * The chunks and embeddings live in Spring AI's {@code vector_store} table, not here.
+ */
 @Repository
 public class PolicyDocumentRepository {
-
-    private static final RowMapper<PolicyDocument> MAPPER = (rs, i) -> new PolicyDocument(
-            rs.getObject("id", UUID.class),
-            rs.getString("title"),
-            Audience.valueOf(rs.getString("audience")),
-            rs.getString("source_name"),
-            rs.getString("content_type"),
-            rs.getString("content_sha256"),
-            rs.getInt("chunk_count"),
-            rs.getString("created_by"),
-            rs.getTimestamp("created_at").toInstant());
 
     private final JdbcClient jdbc;
 
@@ -31,6 +26,10 @@ public class PolicyDocumentRepository {
         this.jdbc = jdbc;
     }
 
+    /**
+     * Inserts the catalogue row. Throws {@code DuplicateKeyException} when a row with the same
+     * {@code content_sha256} exists (unique constraint {@code policy_document_sha_unique}).
+     */
     public void insert(PolicyDocument doc) {
         jdbc.sql("""
                         INSERT INTO policy_document
@@ -50,18 +49,23 @@ public class PolicyDocumentRepository {
     }
 
     public Optional<PolicyDocument> findById(UUID id) {
-        return jdbc.sql("SELECT * FROM policy_document WHERE id = :id").param("id", id).query(MAPPER).optional();
+        return jdbc.sql("SELECT * FROM policy_document WHERE id = :id").param("id", id).query(this::mapRow).optional();
     }
 
     public Optional<PolicyDocument> findBySha256(String sha) {
         return jdbc.sql("SELECT * FROM policy_document WHERE content_sha256 = :sha").param("sha", sha)
-                .query(MAPPER).optional();
+                .query(this::mapRow).optional();
     }
 
     public List<PolicyDocument> findByAudienceIn(Collection<Audience> audiences) {
+        List<String> audienceNames = new ArrayList<>();
+        for (Audience audience : audiences) {
+            audienceNames.add(audience.name());
+        }
+        // Same audience rule as retrieval, applied in SQL: callers only list what they may read.
         return jdbc.sql("SELECT * FROM policy_document WHERE audience IN (:audiences) ORDER BY title")
-                .param("audiences", audiences.stream().map(Audience::name).toList())
-                .query(MAPPER).list();
+                .param("audiences", audienceNames)
+                .query(this::mapRow).list();
     }
 
     public long count() {
@@ -70,5 +74,18 @@ public class PolicyDocumentRepository {
 
     public void deleteById(UUID id) {
         jdbc.sql("DELETE FROM policy_document WHERE id = :id").param("id", id).update();
+    }
+
+    private PolicyDocument mapRow(ResultSet row, int rowNumber) throws SQLException {
+        return new PolicyDocument(
+                row.getObject("id", UUID.class),
+                row.getString("title"),
+                Audience.valueOf(row.getString("audience")),
+                row.getString("source_name"),
+                row.getString("content_type"),
+                row.getString("content_sha256"),
+                row.getInt("chunk_count"),
+                row.getString("created_by"),
+                row.getTimestamp("created_at").toInstant());
     }
 }

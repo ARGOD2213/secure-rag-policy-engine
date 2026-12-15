@@ -63,51 +63,117 @@ public class EvalService {
 
     public EvalReport run(List<EvalCase> cases) {
         List<EvalReport.CaseResult> results = new ArrayList<>();
-        for (EvalCase c : cases) {
-            results.add(evaluate(c));
+        for (EvalCase evalCase : cases) {
+            results.add(evaluate(evalCase));
         }
 
-        long withExpectedDoc = cases.stream().filter(c -> c.expectedTitle() != null).count();
-        double retrievalHitRate = ratio(results.stream().filter(EvalReport.CaseResult::retrievalHit).count(), withExpectedDoc);
-        double citationAccuracy = ratio(results.stream().filter(EvalReport.CaseResult::citationHit).count(), withExpectedDoc);
-        double keywordCoverage = results.stream().mapToDouble(EvalReport.CaseResult::keywordCoverage).average().orElse(1.0);
-        double abstentionAccuracy = ratio(results.stream().filter(EvalReport.CaseResult::abstentionCorrect).count(), results.size());
-        int violations = results.stream().mapToInt(EvalReport.CaseResult::accessViolations).sum();
+        // Count each metric with a plain loop so every number is easy to trace.
+        int casesWithExpectedDocument = 0;
+        for (EvalCase evalCase : cases) {
+            if (evalCase.expectedTitle() != null) {
+                casesWithExpectedDocument++;
+            }
+        }
+        int retrievalHits = 0;
+        int citationHits = 0;
+        int correctAbstentions = 0;
+        int accessViolations = 0;
+        double keywordCoverageSum = 0.0;
+        for (EvalReport.CaseResult result : results) {
+            if (result.retrievalHit()) {
+                retrievalHits++;
+            }
+            if (result.citationHit()) {
+                citationHits++;
+            }
+            if (result.abstentionCorrect()) {
+                correctAbstentions++;
+            }
+            accessViolations += result.accessViolations();
+            keywordCoverageSum += result.keywordCoverage();
+        }
 
-        boolean passed = violations == 0
+        double retrievalHitRate = ratio(retrievalHits, casesWithExpectedDocument);
+        double citationAccuracy = ratio(citationHits, casesWithExpectedDocument);
+        double abstentionAccuracy = ratio(correctAbstentions, results.size());
+        double keywordCoverage = 1.0;
+        if (!results.isEmpty()) {
+            keywordCoverage = keywordCoverageSum / results.size();
+        }
+
+        // Access violations are a hard gate: one leaked chunk fails the whole run.
+        boolean passed = accessViolations == 0
                 && retrievalHitRate >= minRetrievalHitRate
                 && abstentionAccuracy >= minAbstentionAccuracy;
 
         return new EvalReport(cases.size(), round(retrievalHitRate), round(citationAccuracy), round(keywordCoverage),
-                round(abstentionAccuracy), violations, passed, results);
+                round(abstentionAccuracy), accessViolations, passed, results);
     }
 
-    private EvalReport.CaseResult evaluate(EvalCase c) {
-        Set<Audience> visible = accessPolicy.visibleAudiences(c.roles());
-        AnswerService.Result result = answers.answerWithContext(c.question(), null, visible);
+    /** Runs one case through the uncached pipeline and scores it. */
+    private EvalReport.CaseResult evaluate(EvalCase evalCase) {
+        Set<Audience> visible = accessPolicy.visibleAudiences(evalCase.roles());
+        AnswerService.Result result = answers.answerWithContext(evalCase.question(), null, visible);
         AnswerResponse response = result.response();
         List<RetrievedChunk> retrieved = result.retrieved();
 
-        int violations = (int) retrieved.stream().filter(ch -> !visible.contains(ch.audience())).count();
-        boolean retrievalHit = c.expectedTitle() != null
-                && retrieved.stream().anyMatch(ch -> ch.title().equalsIgnoreCase(c.expectedTitle()));
-        boolean citationHit = c.expectedTitle() != null
-                && response.citations().stream().anyMatch(ci -> ci.title().equalsIgnoreCase(c.expectedTitle()));
-        boolean abstentionCorrect = response.grounded() == c.answerable();
-
-        double coverage = 1.0;
-        if (c.answerable() && !c.expectedKeywords().isEmpty()) {
-            String answer = response.answer().toLowerCase(Locale.ROOT);
-            long found = c.expectedKeywords().stream().filter(k -> answer.contains(k.toLowerCase(Locale.ROOT))).count();
-            coverage = (double) found / c.expectedKeywords().size();
+        // Access violation: a retrieved chunk whose audience this caller may not see. Must stay 0.
+        int violations = 0;
+        for (RetrievedChunk chunk : retrieved) {
+            if (!visible.contains(chunk.audience())) {
+                violations++;
+            }
         }
 
-        return new EvalReport.CaseResult(c.id(), c.question(), c.roles(), retrievalHit, citationHit, round(coverage),
-                abstentionCorrect, violations, response.grounded(), response.answer());
+        // Retrieval hit: the expected document is among the retrieved chunks.
+        boolean retrievalHit = false;
+        // Citation hit: the expected document survived citation verification.
+        boolean citationHit = false;
+        if (evalCase.expectedTitle() != null) {
+            for (RetrievedChunk chunk : retrieved) {
+                if (chunk.title().equalsIgnoreCase(evalCase.expectedTitle())) {
+                    retrievalHit = true;
+                    break;
+                }
+            }
+            for (AnswerResponse.Citation citation : response.citations()) {
+                if (citation.title().equalsIgnoreCase(evalCase.expectedTitle())) {
+                    citationHit = true;
+                    break;
+                }
+            }
+        }
+
+        // Abstention correct: grounded answer when answerable, "not found" when not (incl. access denied).
+        boolean abstentionCorrect = response.grounded() == evalCase.answerable();
+
+        double coverage = keywordCoverage(evalCase, response);
+
+        return new EvalReport.CaseResult(evalCase.id(), evalCase.question(), evalCase.roles(), retrievalHit,
+                citationHit, round(coverage), abstentionCorrect, violations, response.grounded(), response.answer());
     }
 
-    private static double ratio(long numerator, long denominator) {
-        return denominator == 0 ? 1.0 : (double) numerator / denominator;
+    /** Share of the expected facts (e.g. "$500", "16 weeks") that appear in the answer, case-insensitive. */
+    private static double keywordCoverage(EvalCase evalCase, AnswerResponse response) {
+        if (!evalCase.answerable() || evalCase.expectedKeywords().isEmpty()) {
+            return 1.0;
+        }
+        String answer = response.answer().toLowerCase(Locale.ROOT);
+        int found = 0;
+        for (String keyword : evalCase.expectedKeywords()) {
+            if (answer.contains(keyword.toLowerCase(Locale.ROOT))) {
+                found++;
+            }
+        }
+        return (double) found / evalCase.expectedKeywords().size();
+    }
+
+    /** numerator / denominator, or 1.0 when there is nothing to measure. */
+    private static double ratio(int numerator, int denominator) {
+        if (denominator == 0) {
+            return 1.0;
+        }
+        return (double) numerator / denominator;
     }
 
     private static double round(double value) {

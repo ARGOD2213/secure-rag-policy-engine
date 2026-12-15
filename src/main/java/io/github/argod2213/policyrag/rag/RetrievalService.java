@@ -13,13 +13,19 @@ import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
- * Role-aware hybrid retrieval: pgvector cosine similarity plus PostgreSQL full-text search, fused with
- * Reciprocal Rank Fusion. The audience filter is applied inside both SQL queries, so restricted
- * chunks are never even returned to the application, let alone sent to the LLM. Every hit is
- * re-checked afterwards as defense in depth.
+ * Role-aware hybrid retrieval.
+ * <ol>
+ *   <li>Vector search in pgvector (cosine similarity, HNSW index) with {@code audience IN (...)} in SQL.</li>
+ *   <li>Keyword search in PostgreSQL full-text ({@link KeywordSearch}) with the same audience filter.</li>
+ *   <li>Merge both lists with Reciprocal Rank Fusion ({@link HybridRanker}).</li>
+ *   <li>Re-check every chunk's audience in Java (defense in depth) and label it S1, S2, ...</li>
+ * </ol>
+ * Because the filter runs inside both SQL queries, restricted chunks never even reach the
+ * application, let alone the model.
  */
 @Service
 public class RetrievalService {
@@ -41,48 +47,73 @@ public class RetrievalService {
 
     public List<RetrievedChunk> retrieve(String question, Integer requestedTopK, Set<Audience> visible) {
         int topK = effectiveTopK(requestedTopK);
+
         // With hybrid search on, fetch more candidates from each side and let RRF pick the best topK.
-        int candidates = config.hybridSearch() ? topK * 2 : topK;
-        SearchRequest request = SearchRequest.builder()
+        int candidates = topK;
+        if (config.hybridSearch()) {
+            candidates = topK * 2;
+        }
+
+        SearchRequest vectorRequest = SearchRequest.builder()
                 .query(question)
                 .topK(candidates)
                 .similarityThreshold(config.similarityThreshold())
+                // Becomes "WHERE metadata->>'audience' IN (...)" inside the pgvector SQL query.
                 .filterExpression(accessPolicy.filterFor(visible))
                 .build();
+        List<Document> hits = vectorStore.similaritySearch(vectorRequest);
 
-        List<Document> hits = vectorStore.similaritySearch(request);
         if (config.hybridSearch()) {
-            hits = HybridRanker.fuse(hits, keywordSearch.search(question, visible, candidates), config.rrfK(), topK);
+            List<Document> keywordHits = keywordSearch.search(question, visible, candidates);
+            hits = HybridRanker.fuse(hits, keywordHits, config.rrfK(), topK);
         }
+
         List<RetrievedChunk> chunks = new ArrayList<>(hits.size());
         for (Document hit : hits) {
             if (!accessPolicy.canSee(hit, visible)) {
-                // Should be impossible given the pushed-down filter; fail closed and make it loud.
+                // Should be impossible given the SQL filter. If it ever happens, fail closed and log loudly.
                 log.error("Access filter bypass detected for chunk {} - dropping it", hit.getId());
                 continue;
             }
-            var meta = hit.getMetadata();
-            chunks.add(new RetrievedChunk(
-                    "S" + (chunks.size() + 1),
-                    String.valueOf(meta.get(DocumentIngestionService.DOCUMENT_ID_KEY)),
-                    String.valueOf(meta.get(DocumentIngestionService.TITLE_KEY)),
-                    Audience.valueOf(String.valueOf(meta.get(AccessPolicy.AUDIENCE_KEY))),
-                    toInt(meta.get(DocumentIngestionService.CHUNK_INDEX_KEY)),
-                    hit.getText(),
-                    hit.getScore() == null ? 0.0 : hit.getScore()));
+            String sourceId = "S" + (chunks.size() + 1);
+            chunks.add(toRetrievedChunk(sourceId, hit));
         }
         return chunks;
     }
 
-    /** Requested topK, defaulted and capped at the configured maximum. */
+    /** Requested topK, or the default when not given, never more than the configured maximum. */
     public int effectiveTopK(Integer requestedTopK) {
-        return Math.min(requestedTopK == null ? config.topK() : requestedTopK, config.maxTopK());
+        int topK = config.topK();
+        if (requestedTopK != null) {
+            topK = requestedTopK;
+        }
+        return Math.min(topK, config.maxTopK());
     }
 
-    private static int toInt(Object value) {
-        if (value instanceof Number n) {
-            return n.intValue();
+    /** Copies the chunk metadata written at ingestion time into a typed record. */
+    private static RetrievedChunk toRetrievedChunk(String sourceId, Document hit) {
+        Map<String, Object> metadata = hit.getMetadata();
+        String documentId = String.valueOf(metadata.get(DocumentIngestionService.DOCUMENT_ID_KEY));
+        String title = String.valueOf(metadata.get(DocumentIngestionService.TITLE_KEY));
+        Audience audience = Audience.valueOf(String.valueOf(metadata.get(AccessPolicy.AUDIENCE_KEY)));
+        int chunkIndex = toInt(metadata.get(DocumentIngestionService.CHUNK_INDEX_KEY));
+
+        // Keyword-only hits have no cosine score; report 0.0 for them.
+        double score = 0.0;
+        if (hit.getScore() != null) {
+            score = hit.getScore();
         }
-        return value == null ? 0 : Integer.parseInt(value.toString());
+        return new RetrievedChunk(sourceId, documentId, title, audience, chunkIndex, hit.getText(), score);
+    }
+
+    /** Metadata is stored as JSON, so a number can come back as Integer, Long or String. */
+    private static int toInt(Object value) {
+        if (value instanceof Number number) {
+            return number.intValue();
+        }
+        if (value == null) {
+            return 0;
+        }
+        return Integer.parseInt(value.toString());
     }
 }

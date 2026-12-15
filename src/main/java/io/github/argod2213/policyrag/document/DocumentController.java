@@ -57,10 +57,16 @@ public class DocumentController {
         if (file.isEmpty()) {
             throw new IllegalArgumentException("Uploaded file is empty");
         }
-        String name = file.getOriginalFilename() == null ? "upload" : file.getOriginalFilename();
-        String type = file.getContentType() == null ? MediaType.APPLICATION_OCTET_STREAM_VALUE : file.getContentType();
+        String fileName = file.getOriginalFilename();
+        if (fileName == null) {
+            fileName = "upload";
+        }
+        String contentType = file.getContentType();
+        if (contentType == null) {
+            contentType = MediaType.APPLICATION_OCTET_STREAM_VALUE;
+        }
         return ingestion.ingest(new DocumentIngestionService.IngestCommand(
-                title, audience, name, type, file.getBytes(), auth.getName()));
+                title, audience, fileName, contentType, file.getBytes(), auth.getName()));
     }
 
     /** Convenience endpoint for ingesting raw text / Markdown as JSON. */

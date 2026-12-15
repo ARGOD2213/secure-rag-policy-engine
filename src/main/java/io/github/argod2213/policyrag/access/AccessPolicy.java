@@ -5,10 +5,12 @@ import org.springframework.ai.vectorstore.filter.Filter;
 import org.springframework.ai.vectorstore.filter.FilterExpressionBuilder;
 import org.springframework.stereotype.Component;
 
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Optional;
 import java.util.Set;
 
 /**
@@ -42,14 +44,26 @@ public class AccessPolicy {
         if (visible.isEmpty()) {
             throw new IllegalArgumentException("visible audiences must not be empty");
         }
-        List<Object> values = visible.stream().map(Audience::name).map(Object.class::cast).toList();
-        return new FilterExpressionBuilder().in(AUDIENCE_KEY, values).build();
+        List<Object> audienceNames = new ArrayList<>();
+        for (Audience audience : visible) {
+            audienceNames.add(audience.name());
+        }
+        // Spring AI's PgVectorStore turns this into SQL on the metadata JSON column, e.g.
+        // metadata::jsonb @@ '$.audience == "PUBLIC" || $.audience == "EMPLOYEE"'.
+        return new FilterExpressionBuilder().in(AUDIENCE_KEY, audienceNames).build();
     }
 
     /** Post-retrieval check so a misconfigured filter can never leak a restricted chunk. */
     public boolean canSee(Document chunk, Set<Audience> visible) {
-        Object raw = chunk.getMetadata().get(AUDIENCE_KEY);
-        return raw != null && Audience.parse(raw.toString()).map(visible::contains).orElse(false);
+        Object rawAudience = chunk.getMetadata().get(AUDIENCE_KEY);
+        if (rawAudience == null) {
+            return false;   // a chunk without an audience is never shown (fail closed)
+        }
+        Optional<Audience> audience = Audience.parse(rawAudience.toString());
+        if (audience.isEmpty()) {
+            return false;   // unknown audience value: fail closed
+        }
+        return visible.contains(audience.get());
     }
 
     private static String stripRolePrefix(String role) {

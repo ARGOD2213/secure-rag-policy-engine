@@ -42,10 +42,12 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.multipart;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -236,6 +238,55 @@ class PolicyRagIT {
         mvc.perform(delete("/api/documents/" + id).header("Authorization", bearer("admin")))
                 .andExpect(status().isNoContent());
         assertThat(ask("alice", "Can I bring dogs to the Berlin office?").get("grounded").asBoolean()).isFalse();
+    }
+
+    @Test
+    void replacingADocumentSwapsItsChunksAndKeepsItsId() throws Exception {
+        String id = ingest("Parking Policy", "EMPLOYEE",
+                "Parking: employees may park in the Berlin garage on level minus two.");
+        String newContent = "Parking: employees may park in the Munich garage on level minus four. "
+                + "Electric cars charge for free.";
+        String payload = json.writeValueAsString(
+                Map.of("title", "Parking Policy", "audience", "EMPLOYEE", "content", newContent));
+
+        // Only admins may replace; an unknown id is 404.
+        mvc.perform(put("/api/documents/" + id + "/text").header("Authorization", bearer("alice"))
+                        .contentType(MediaType.APPLICATION_JSON).content(payload))
+                .andExpect(status().isForbidden());
+        mvc.perform(put("/api/documents/" + UUID.randomUUID() + "/text").header("Authorization", bearer("admin"))
+                        .contentType(MediaType.APPLICATION_JSON).content(payload))
+                .andExpect(status().isNotFound());
+
+        mvc.perform(put("/api/documents/" + id + "/text").header("Authorization", bearer("admin"))
+                        .contentType(MediaType.APPLICATION_JSON).content(payload))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.id").value(id));
+
+        // Only the new chunks are stored under the same document id.
+        List<String> chunkTexts = jdbc.sql("SELECT content FROM vector_store WHERE metadata->>'document_id' = :id")
+                .param("id", id).query(String.class).list();
+        assertThat(chunkTexts).isNotEmpty().allSatisfy(text -> assertThat(text).doesNotContain("Berlin"));
+        assertThat(chunkTexts).anySatisfy(text -> assertThat(text).contains("Munich"));
+
+        // A file with no text is rejected before the old chunks are touched.
+        assertThatThrownBy(() -> ingestionService.replace(UUID.fromString(id), new DocumentIngestionService.IngestCommand(
+                "Parking Policy", Audience.EMPLOYEE, "empty.txt", "text/plain", "   ".getBytes(), "admin")))
+                .isInstanceOf(IllegalArgumentException.class);
+        long chunksAfterFailure = jdbc.sql("SELECT count(*) FROM vector_store WHERE metadata->>'document_id' = :id")
+                .param("id", id).query(Long.class).single();
+        assertThat(chunksAfterFailure).isEqualTo(chunkTexts.size());
+
+        // Replacing with content that another document already has is a duplicate -> 409.
+        String otherId = ingest("Bike Policy", "EMPLOYEE", "Bikes: employees may park bikes in the courtyard.");
+        String duplicate = json.writeValueAsString(Map.of("title", "Parking Policy", "audience", "EMPLOYEE",
+                "content", "Bikes: employees may park bikes in the courtyard."));
+        mvc.perform(put("/api/documents/" + id + "/text").header("Authorization", bearer("admin"))
+                        .contentType(MediaType.APPLICATION_JSON).content(duplicate))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.existingDocumentId").value(otherId));
+
+        ingestionService.delete(UUID.fromString(id));
+        ingestionService.delete(UUID.fromString(otherId));
     }
 
     @Test

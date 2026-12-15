@@ -52,6 +52,37 @@ public class PolicyDocumentRepository {
         return jdbc.sql("SELECT * FROM policy_document WHERE id = :id").param("id", id).query(this::mapRow).optional();
     }
 
+    /**
+     * Reads the row and locks it until the current transaction ends ({@code SELECT ... FOR UPDATE}).
+     * Used by {@code DocumentIngestionService.replace}: a second replace (or delete) of the same
+     * document waits here instead of mixing its chunks with the first one's.
+     */
+    public Optional<PolicyDocument> findByIdForUpdate(UUID id) {
+        return jdbc.sql("SELECT * FROM policy_document WHERE id = :id FOR UPDATE").param("id", id)
+                .query(this::mapRow).optional();
+    }
+
+    /**
+     * Overwrites the content columns of an existing row (id, created_by and created_at stay).
+     * Throws {@code DuplicateKeyException} when another row already has the new content hash.
+     */
+    public void updateContent(PolicyDocument doc) {
+        jdbc.sql("""
+                        UPDATE policy_document
+                        SET title = :title, audience = :audience, source_name = :sourceName,
+                            content_type = :contentType, content_sha256 = :sha, chunk_count = :chunkCount
+                        WHERE id = :id
+                        """)
+                .param("id", doc.id())
+                .param("title", doc.title())
+                .param("audience", doc.audience().name())
+                .param("sourceName", doc.sourceName())
+                .param("contentType", doc.contentType())
+                .param("sha", doc.contentSha256())
+                .param("chunkCount", doc.chunkCount())
+                .update();
+    }
+
     public Optional<PolicyDocument> findBySha256(String sha) {
         return jdbc.sql("SELECT * FROM policy_document WHERE content_sha256 = :sha").param("sha", sha)
                 .query(this::mapRow).optional();

@@ -121,6 +121,68 @@ public class DocumentIngestionService {
         return doc;
     }
 
+    /**
+     * Replaces the content of an existing document, keeping its id (so links and audit rows that
+     * point at it stay valid).
+     *
+     * <p>Order inside one transaction: lock the row, extract and chunk the new text, delete the old
+     * chunks, embed and insert the new chunks, update the row. If anything fails (bad file, model
+     * down while embedding, duplicate content), everything rolls back and the old version stays
+     * searchable: readers never see a document with no chunks or with old and new chunks mixed.
+     *
+     * <p>Concurrency: {@code findByIdForUpdate} locks the row, so two replaces of the same document
+     * run one after the other. Duplicates: new content that equals another document gives 409;
+     * the same content as this document's current version is a no-op (no re-embedding).
+     */
+    @Transactional
+    public PolicyDocument replace(UUID documentId, IngestCommand command) {
+        // 1. Lock the existing row (404 when it does not exist).
+        Optional<PolicyDocument> found = repository.findByIdForUpdate(documentId);
+        if (found.isEmpty()) {
+            throw new DocumentNotFoundException(documentId);
+        }
+        PolicyDocument current = found.get();
+
+        // 2. Duplicate checks on the new bytes.
+        String sha = sha256(command.content());
+        boolean sameContentAndMetadata = sha.equals(current.contentSha256())
+                && command.title().equals(current.title())
+                && command.audience() == current.audience();
+        if (sameContentAndMetadata) {
+            return current;   // nothing changed: do not pay for embedding again
+        }
+        Optional<PolicyDocument> other = repository.findBySha256(sha);
+        if (other.isPresent() && !other.get().id().equals(documentId)) {
+            throw new DuplicateDocumentException(other.get().id());
+        }
+
+        // 3. Extract and chunk BEFORE touching the old chunks, so a bad file changes nothing.
+        String text = normalize(extractText(command));
+        if (text.isBlank()) {
+            throw new IllegalArgumentException("Document contains no extractable text");
+        }
+        List<Document> chunks = chunk(documentId, command, text);
+
+        // 4. Swap the chunks: old ones out, new ones embedded and in. Same transaction as step 5.
+        vectorStore.delete(new FilterExpressionBuilder().eq(DOCUMENT_ID_KEY, documentId.toString()).build());
+        vectorStore.add(chunks);
+
+        // 5. Update the catalogue row. The unique index still guards a concurrent upload of the same bytes.
+        PolicyDocument updated = new PolicyDocument(documentId, command.title(), command.audience(),
+                command.sourceName(), command.contentType(), sha, chunks.size(), current.createdBy(), current.createdAt());
+        try {
+            repository.updateContent(updated);
+        } catch (DuplicateKeyException e) {
+            throw new DuplicateDocumentException(null);
+        }
+
+        // 6. Clear the answer cache after commit (answers may quote the old version).
+        events.publishEvent(new CorpusChangedEvent(documentId, CorpusChangedEvent.Change.REPLACED));
+        log.info("Replaced '{}' ({}) with {} chunks for audience {}", updated.title(), documentId, chunks.size(),
+                updated.audience());
+        return updated;
+    }
+
     /** Deletes the chunks and the catalogue row in one transaction: either both go or neither does. */
     @Transactional
     public void delete(UUID documentId) {

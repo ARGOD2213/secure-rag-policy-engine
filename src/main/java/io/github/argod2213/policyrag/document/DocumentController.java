@@ -14,6 +14,7 @@ import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
@@ -75,6 +76,19 @@ public class DocumentController {
     @PreAuthorize("hasRole('ADMIN')")
     public PolicyDocument ingestText(@Valid @RequestBody TextDocumentRequest request, Authentication auth) {
         return ingestion.ingest(new DocumentIngestionService.IngestCommand(
+                request.title(), request.audience(), request.title() + ".md", "text/markdown",
+                request.content().getBytes(StandardCharsets.UTF_8), auth.getName()));
+    }
+
+    /**
+     * Replaces the content of an existing document (same id). Old chunks are deleted and the new
+     * text is re-ingested in one transaction, so a failure leaves the old version in place.
+     */
+    @PutMapping(path = "/{id}/text", consumes = MediaType.APPLICATION_JSON_VALUE)
+    @PreAuthorize("hasRole('ADMIN')")
+    public PolicyDocument replaceText(@PathVariable UUID id, @Valid @RequestBody TextDocumentRequest request,
+                                      Authentication auth) {
+        return ingestion.replace(id, new DocumentIngestionService.IngestCommand(
                 request.title(), request.audience(), request.title() + ".md", "text/markdown",
                 request.content().getBytes(StandardCharsets.UTF_8), auth.getName()));
     }

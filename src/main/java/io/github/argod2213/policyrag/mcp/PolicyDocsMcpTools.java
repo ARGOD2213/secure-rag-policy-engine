@@ -1,6 +1,7 @@
 package io.github.argod2213.policyrag.mcp;
 
 import io.github.argod2213.policyrag.access.Audience;
+import io.github.argod2213.policyrag.audit.QuestionAuditService;
 import io.github.argod2213.policyrag.document.PolicyDocument;
 import io.github.argod2213.policyrag.document.PolicyDocumentRepository;
 import io.github.argod2213.policyrag.rag.AnswerResponse;
@@ -48,13 +49,15 @@ public class PolicyDocsMcpTools {
     private final PolicyDocumentRepository documents;
     private final CurrentUser currentUser;
     private final RateLimiter rateLimiter;
+    private final QuestionAuditService audit;
 
     public PolicyDocsMcpTools(ObjectProvider<AnswerService> answers, PolicyDocumentRepository documents,
-                              CurrentUser currentUser, RateLimiter rateLimiter) {
+                              CurrentUser currentUser, RateLimiter rateLimiter, QuestionAuditService audit) {
         this.answers = answers;
         this.documents = documents;
         this.currentUser = currentUser;
         this.rateLimiter = rateLimiter;
+        this.audit = audit;
     }
 
     @Tool(name = "ask_policy", description = """
@@ -77,7 +80,10 @@ public class PolicyDocsMcpTools {
         // Audiences come from the verified token's roles, never from the tool arguments.
         Set<Audience> visible = currentUser.visibleAudiences(auth);
         // AnswerService applies the daily token budget, the answer cache and citation checks.
-        return answers.getObject().answer(question, null, visible, userName);
+        AnswerResponse response = answers.getObject().answer(question, null, visible, userName);
+        // Same audit trail as the REST API, marked as coming through MCP.
+        audit.record(userName, QuestionAuditService.CHANNEL_MCP, question, visible, response);
+        return response;
     }
 
     @Tool(name = "list_documents", description = """

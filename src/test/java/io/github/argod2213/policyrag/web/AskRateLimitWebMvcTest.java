@@ -2,6 +2,7 @@ package io.github.argod2213.policyrag.web;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.argod2213.policyrag.access.AccessPolicy;
+import io.github.argod2213.policyrag.audit.QuestionAuditService;
 import io.github.argod2213.policyrag.config.AppProperties;
 import io.github.argod2213.policyrag.rag.AnswerResponse;
 import io.github.argod2213.policyrag.rag.AnswerService;
@@ -57,6 +58,8 @@ class AskRateLimitWebMvcTest {
 
     @MockitoBean
     AnswerService answerService;
+    @MockitoBean
+    QuestionAuditService questionAuditService;
 
     @Test
     void thirdQuestionWithinAMinuteGets429WithRetryAfterAndNoModelCall() throws Exception {

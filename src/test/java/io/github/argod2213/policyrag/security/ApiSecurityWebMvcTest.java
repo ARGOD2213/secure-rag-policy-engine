@@ -3,6 +3,7 @@ package io.github.argod2213.policyrag.security;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.argod2213.policyrag.access.AccessPolicy;
+import io.github.argod2213.policyrag.audit.QuestionAuditService;
 import io.github.argod2213.policyrag.access.Audience;
 import io.github.argod2213.policyrag.config.AppProperties;
 import io.github.argod2213.policyrag.document.DocumentController;
@@ -87,6 +88,8 @@ class ApiSecurityWebMvcTest {
 
     @MockitoBean
     AnswerService answerService;
+    @MockitoBean
+    QuestionAuditService questionAuditService;
     @MockitoBean
     DocumentIngestionService ingestion;
     @MockitoBean

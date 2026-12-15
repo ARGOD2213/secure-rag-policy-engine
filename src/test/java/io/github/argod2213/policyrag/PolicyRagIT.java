@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.argod2213.policyrag.access.AccessPolicy;
 import io.github.argod2213.policyrag.access.Audience;
+import io.github.argod2213.policyrag.audit.QuestionAuditService;
 import io.github.argod2213.policyrag.document.DocumentIngestionService;
 import io.github.argod2213.policyrag.document.DuplicateDocumentException;
 import io.github.argod2213.policyrag.document.PolicyDocument;
@@ -287,6 +288,37 @@ class PolicyRagIT {
 
         ingestionService.delete(UUID.fromString(id));
         ingestionService.delete(UUID.fromString(otherId));
+    }
+
+    @Test
+    void everyAnsweredQuestionIsAuditedAndOnlyAdminsCanReadTheAudit() throws Exception {
+        String question = "How many days per week may employees work remotely?";
+        JsonNode answer = ask("felix", question);
+        String citedDocumentId = answer.get("citations").get(0).get("documentId").asText();
+
+        mvc.perform(get("/api/admin/audit").header("Authorization", bearer("felix"))).andExpect(status().isForbidden());
+        mvc.perform(get("/api/admin/audit").param("size", "500").header("Authorization", bearer("admin")))
+                .andExpect(status().isBadRequest());
+
+        String body = mvc.perform(get("/api/admin/audit").param("username", "felix")
+                        .header("Authorization", bearer("admin")))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        JsonNode newest = json.readTree(body).get("entries").get(0);
+        assertThat(newest.get("username").asText()).isEqualTo("felix");
+        assertThat(newest.get("channel").asText()).isEqualTo("API");
+        assertThat(newest.get("questionSha256").asText()).isEqualTo(QuestionAuditService.questionHash(question));
+        assertThat(newest.get("audiences").asText()).isEqualTo("EMPLOYEE,FINANCE,PUBLIC");
+        assertThat(newest.get("citedDocumentIds")).extracting(JsonNode::asText).contains(citedDocumentId);
+        // The question text and the answer text are not stored.
+        assertThat(body).doesNotContain("remotely").doesNotContain(answer.get("answer").asText());
+
+        // "Who was shown this document?"
+        String byDocument = mvc.perform(get("/api/admin/audit").param("documentId", citedDocumentId)
+                        .header("Authorization", bearer("admin")))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        assertThat(json.readTree(byDocument).get("entries").findValuesAsText("username")).contains("felix");
     }
 
     @Test

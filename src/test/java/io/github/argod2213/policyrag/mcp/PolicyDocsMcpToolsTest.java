@@ -1,6 +1,7 @@
 package io.github.argod2213.policyrag.mcp;
 
 import io.github.argod2213.policyrag.access.AccessPolicy;
+import io.github.argod2213.policyrag.audit.QuestionAuditService;
 import io.github.argod2213.policyrag.access.Audience;
 import io.github.argod2213.policyrag.document.PolicyDocument;
 import io.github.argod2213.policyrag.document.PolicyDocumentRepository;
@@ -26,6 +27,8 @@ import java.util.UUID;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -37,8 +40,9 @@ class PolicyDocsMcpToolsTest {
     private final AnswerService answers = mock(AnswerService.class);
     private final PolicyDocumentRepository documents = mock(PolicyDocumentRepository.class);
     private final RateLimiter rateLimiter = mock(RateLimiter.class);
+    private final QuestionAuditService audit = mock(QuestionAuditService.class);
     private final PolicyDocsMcpTools tools =
-            new PolicyDocsMcpTools(providerOf(answers), documents, new CurrentUser(new AccessPolicy()), rateLimiter);
+            new PolicyDocsMcpTools(providerOf(answers), documents, new CurrentUser(new AccessPolicy()), rateLimiter, audit);
 
     /** The real class asks for AnswerService through an ObjectProvider (see its comment); give it the mock. */
     private static org.springframework.beans.factory.ObjectProvider<AnswerService> providerOf(AnswerService service) {
@@ -63,6 +67,8 @@ class PolicyDocsMcpToolsTest {
         verify(rateLimiter).acquire("alice");
         // The user name is passed, so AnswerService charges alice's daily token budget.
         verify(answers).answer("How many remote days?", null, EnumSet.of(Audience.PUBLIC, Audience.EMPLOYEE), "alice");
+        verify(audit).record(eq("alice"), eq(QuestionAuditService.CHANNEL_MCP), eq("How many remote days?"),
+                eq(EnumSet.of(Audience.PUBLIC, Audience.EMPLOYEE)), any());
     }
 
     @Test

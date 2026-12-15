@@ -1,6 +1,7 @@
 package io.github.argod2213.policyrag.rag;
 
 import io.github.argod2213.policyrag.access.Audience;
+import io.github.argod2213.policyrag.audit.QuestionAuditService;
 import io.github.argod2213.policyrag.security.CurrentUser;
 import io.github.argod2213.policyrag.web.RateLimiter;
 import jakarta.validation.Valid;
@@ -23,11 +24,14 @@ public class AskController {
     private final AnswerService answers;
     private final CurrentUser currentUser;
     private final RateLimiter rateLimiter;
+    private final QuestionAuditService audit;
 
-    public AskController(AnswerService answers, CurrentUser currentUser, RateLimiter rateLimiter) {
+    public AskController(AnswerService answers, CurrentUser currentUser, RateLimiter rateLimiter,
+                         QuestionAuditService audit) {
         this.answers = answers;
         this.currentUser = currentUser;
         this.rateLimiter = rateLimiter;
+        this.audit = audit;
     }
 
     /**
@@ -42,7 +46,10 @@ public class AskController {
         rateLimiter.acquire(userName);
         // Audiences come from the verified token's roles, never from the request body.
         Set<Audience> visible = currentUser.visibleAudiences(auth);
-        return answers.answer(request.question(), request.topK(), visible, userName);
+        AnswerResponse response = answers.answer(request.question(), request.topK(), visible, userName);
+        // Audit every answered question (cached ones too): who, when, which documents were cited.
+        audit.record(userName, QuestionAuditService.CHANNEL_API, request.question(), visible, response);
+        return response;
     }
 
     public record AskRequest(@NotBlank @Size(max = 2000) String question,

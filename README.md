@@ -120,6 +120,7 @@ src/main/java/io/github/argod2213/policyrag
 │   ├── AuthController.java            POST /api/auth/token, /refresh, /logout
 │   ├── TokenService.java              issue / rotate / revoke tokens
 │   ├── RefreshTokenStore.java         remembers used refresh-token ids (single use)
+│   ├── LoginThrottle.java             locks a username after 5 failed logins (LoginLockedException -> 429)
 │   ├── CurrentUser.java               JWT authorities -> visible audiences
 │   └── ProblemDetailsSecurityHandler.java   401 / 403 as RFC 9457 problem details
 └── web/
@@ -206,20 +207,26 @@ Request / response:
   "refreshToken": "eyJ...", "refreshExpiresIn": 28800, "roles": ["EMPLOYEE"] }
 ```
 
-**Flow:** `AuthController.token()` -> `UserDetailsService.loadUserByUsername()` (in-memory users from
-`SecurityConfig.userDetailsService()`) -> `PasswordEncoder.matches()` -> `TokenService.issue()`
-1. Load the user. Unknown user: still run one BCrypt check against a dummy hash, then 401.
-2. Compare the password with the BCrypt hash. Wrong: 401 with the same message as an unknown user.
-3. `TokenService.issue()` builds two HS256 JWTs: access (`token_use=access`, `roles`, 15 min) and refresh
+**Flow:** `AuthController.token()` -> `LoginThrottle.checkNotLocked()` -> `UserDetailsService.loadUserByUsername()`
+(in-memory users from `SecurityConfig.userDetailsService()`) -> `PasswordEncoder.matches()` -> `TokenService.issue()`
+1. `LoginThrottle.checkNotLocked(username)`: after 5 wrong passwords in a row this username is locked for 15 minutes
+   -> 429 + `Retry-After`, even with the right password.
+2. Load the user. Unknown user: still run one BCrypt check against a dummy hash, count a failure, then 401.
+3. Compare the password with the BCrypt hash. Wrong: `LoginThrottle.recordFailure()`, 401 with the same message as an
+   unknown user. Right: `LoginThrottle.recordSuccess()` resets the count.
+4. `TokenService.issue()` builds two HS256 JWTs: access (`token_use=access`, `roles`, 15 min) and refresh
    (`token_use=refresh`, no roles, 8 h). Both have a random `jti` (token id).
 
 **Interview angles**
 - *Security:* same 401 body and similar timing for "no such user" and "wrong password", so usernames cannot be
   discovered. Passwords from config are hashed at startup; only BCrypt hashes are kept.
 - *Validation:* `@NotBlank` on both fields; missing field -> 400.
-- *Duplicates / concurrency:* login has no state; logging in twice just gives two independent token pairs.
-- *Failure:* no database or model involved; nothing external can fail.
-- *Not implemented:* no login lockout / brute-force throttling on this endpoint (the rate limiter covers `/api/ask` only).
+- *Brute force:* `LoginThrottle` locks a username for 15 minutes after 5 consecutive failures. Failures for unknown
+  usernames are counted too, so the 429 does not reveal which usernames exist. Trade-off: anyone who knows a username
+  can lock it for 15 minutes (temporary on purpose); a per-IP limit at the load balancer would complement it.
+- *Duplicates / concurrency:* logging in twice gives two independent token pairs. Failure counters are created with
+  atomic `computeIfAbsent` and updated in `synchronized` methods, so concurrent wrong passwords are all counted.
+- *Failure:* no database or model involved; nothing external can fail. Counters are in memory, per instance.
 
 ### 5.2 `POST /api/auth/refresh` – rotate tokens
 
@@ -419,7 +426,7 @@ actuator endpoint require the ADMIN role (`PolicyRagIT.metricsEndpointIsAdminOnl
 | Authentication problem / role problem | 401 / 403 (`ProblemDetailsSecurityHandler`) |
 | `DocumentNotFoundException` | 404 |
 | `DuplicateDocumentException` | 409 (+ `existingDocumentId`) |
-| `RateLimitExceededException`, `TokenBudgetExceededException` | 429 + `Retry-After` |
+| `RateLimitExceededException`, `TokenBudgetExceededException`, `LoginLockedException` | 429 + `Retry-After` |
 | `ModelUnavailableException` | 503 + `Retry-After: 10` |
 
 ### Caching (`AnswerCache`)
@@ -433,6 +440,7 @@ never cached.
 |---|---|---|---|
 | Requests per minute on `/api/ask` | `RateLimiter` (token bucket) | 30 | 429 + `Retry-After` seconds |
 | Model tokens per UTC day | `DailyTokenBudget` | 200,000 | 429 + `Retry-After` until midnight UTC |
+| Failed logins in a row per username | `LoginThrottle` | 5, then locked 15 min | 429 + `Retry-After` |
 
 Token counts come from the provider's reported usage (prompt + completion); if the provider reports none, an
 estimate of 4 characters per token is used. Both limits are in memory and per instance (see section 8).
@@ -497,7 +505,7 @@ mvn verify     # unit + slice tests, Testcontainers integration tests, eval set,
 ```
 Docker must be running. No API keys needed: tests use offline stand-in models (`ExtractiveChatModel`,
 `HashingEmbeddingModel`, see [RAG guide section 19](docs/RAG-GUIDE.md#19-how-the-models-were-tested)).
-Current result: 102 unit/slice tests + 20 integration tests, 0 failures.
+Current result: 108 unit/slice tests + 20 integration tests, 0 failures.
 
 | Claim | Proved by |
 |---|---|
@@ -514,6 +522,7 @@ Current result: 102 unit/slice tests + 20 integration tests, 0 failures.
 | Rate limit bursts/refill/per user; 429 + Retry-After | `RateLimiterTest`, `AskRateLimitWebMvcTest` |
 | Daily token budget: charge, reset, per user, concurrent counting, cached answers still served | `DailyTokenBudgetTest`, `AnswerServiceTokenBudgetTest`, `AskRateLimitWebMvcTest.exhaustedDailyTokenBudgetGets429WithRetryAfterUntilMidnight` |
 | 401 vs 403, refresh-as-access rejected, audiences from token not body | `ApiSecurityWebMvcTest` |
+| Login lockout after 5 failures, reset on success, case-insensitive | `LoginThrottleTest`, `ApiSecurityWebMvcTest.usernameIsLockedAfterFiveFailedLoginsEvenForTheRightPassword` |
 | Refresh rotation, replay rejected, logout, concurrent replay has one winner | `ApiSecurityWebMvcTest.refreshRotatesTokensAndRejectsReplay`, `ApiSecurityWebMvcTest.logoutRevokesTheRefreshToken`, `RefreshTokenStoreTest` |
 | Concurrent identical uploads store one document | `PolicyRagIT.concurrentUploadsOfTheSameFileStoreItOnce` |
 | Metrics are ADMIN only, health is public | `PolicyRagIT.metricsEndpointIsAdminOnlyButHealthIsPublic` |
@@ -555,7 +564,7 @@ the JaCoCo report.
 
 ## 9. Not implemented / known limits
 
-- **Single instance state.** Rate-limit buckets, daily token counters, the answer cache and used refresh-token ids
+- **Single instance state.** Rate-limit buckets, daily token counters, login-failure counters, the answer cache and used refresh-token ids
   live in memory: per instance and lost on restart. With N instances the effective limits are N times higher.
   Multi-instance design: Redis (`INCR`/`EXPIRE`, `SET NX EX`, cache keys with a corpus version).
 - **Token budget is a soft cap.** The cost of a call is known only after it, so the call that crosses the limit is
@@ -565,7 +574,7 @@ the JaCoCo report.
 - **No chunk overlap**, no heading-aware splitting; one audience per document (no per-user ACLs).
 - **Pattern-based injection detection** will miss some paraphrases and other languages; the architectural layers
   (SQL filter, citation verification) do not depend on it.
-- **Access tokens cannot be revoked** before expiry (15 min); no login lockout on `/api/auth/token`.
+- **Access tokens cannot be revoked** before expiry (15 min). Login lockout is per username only (no per-IP limit).
 - **Demo users in config**, not a real identity provider; HS256 shared secret.
 - **No MCP server or tools.** Where MCP would fit is described as future work in the RAG guide.
 - **No pagination** on `GET /api/documents`; ingestion is synchronous; no document versioning.

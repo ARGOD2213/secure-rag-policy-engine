@@ -74,6 +74,10 @@ app:
     issuer: secure-rag-policy-engine
     token-ttl: ${JWT_ACCESS_TTL:15m}
     refresh-token-ttl: ${JWT_REFRESH_TTL:8h}
+    # Brute-force protection: lock a username for lock-duration after max-failures wrong passwords in a row
+    login-throttle:
+      max-failures: 5
+      lock-duration: 15m
     # Demo users for local development only. Override or disable in real deployments.
     users:
       - username: alice

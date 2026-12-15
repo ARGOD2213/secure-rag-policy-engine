@@ -70,7 +70,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  */
 @WebMvcTest(controllers = {AuthController.class, AskController.class, DocumentController.class, EvalController.class})
 @Import({SecurityConfig.class, TokenService.class, RefreshTokenStore.class, CurrentUser.class, AccessPolicy.class,
-        RateLimiter.class})
+        RateLimiter.class, LoginThrottle.class})
 @EnableConfigurationProperties(AppProperties.class)
 @ActiveProfiles("test")
 class ApiSecurityWebMvcTest {
@@ -82,6 +82,8 @@ class ApiSecurityWebMvcTest {
     ObjectMapper json;
     @Autowired
     JwtEncoder encoder;
+    @Autowired
+    LoginThrottle loginThrottle;
 
     @MockitoBean
     AnswerService answerService;
@@ -156,6 +158,33 @@ class ApiSecurityWebMvcTest {
                         .content("{\"username\":\"nobody\",\"password\":\"nope\"}"))
                 .andExpect(status().isUnauthorized()).andReturn().getResponse().getContentAsString();
         assertThat(json.readTree(wrongPassword).get("detail")).isEqualTo(json.readTree(unknownUser).get("detail"));
+    }
+
+    @Test
+    void usernameIsLockedAfterFiveFailedLoginsEvenForTheRightPassword() throws Exception {
+        // The Spring context (and so the throttle) is shared by the tests in this class: unlock felix at the end.
+        try {
+            lockOutFelixAndCheck();
+        } finally {
+            loginThrottle.recordSuccess("felix");
+        }
+    }
+
+    private void lockOutFelixAndCheck() throws Exception {
+        for (int attempt = 0; attempt < 5; attempt++) {
+            mvc.perform(post("/api/auth/token").contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"username\":\"felix\",\"password\":\"guess" + attempt + "\"}"))
+                    .andExpect(status().isUnauthorized());
+        }
+        mvc.perform(post("/api/auth/token").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"username\":\"felix\",\"password\":\"password\"}"))
+                .andExpect(status().isTooManyRequests())
+                .andExpect(header().exists(HttpHeaders.RETRY_AFTER))
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON));
+        // Other users are not affected.
+        mvc.perform(post("/api/auth/token").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"username\":\"alice\",\"password\":\"password\"}"))
+                .andExpect(status().isOk());
     }
 
     @Test

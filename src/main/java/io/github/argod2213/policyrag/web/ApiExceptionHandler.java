@@ -3,6 +3,7 @@ package io.github.argod2213.policyrag.web;
 import io.github.argod2213.policyrag.document.DocumentNotFoundException;
 import io.github.argod2213.policyrag.document.DuplicateDocumentException;
 import io.github.argod2213.policyrag.rag.ModelUnavailableException;
+import io.github.argod2213.policyrag.security.LoginLockedException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpHeaders;
@@ -35,6 +36,14 @@ public class ApiExceptionHandler extends ResponseEntityExceptionHandler {
 
     @ExceptionHandler(RateLimitExceededException.class)
     ResponseEntity<ProblemDetail> tooManyRequests(RateLimitExceededException e) {
+        ProblemDetail problem = ProblemDetail.forStatusAndDetail(HttpStatus.TOO_MANY_REQUESTS, e.getMessage());
+        return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
+                .header(HttpHeaders.RETRY_AFTER, String.valueOf(e.retryAfterSeconds()))
+                .body(problem);
+    }
+
+    @ExceptionHandler(LoginLockedException.class)
+    ResponseEntity<ProblemDetail> loginLocked(LoginLockedException e) {
         ProblemDetail problem = ProblemDetail.forStatusAndDetail(HttpStatus.TOO_MANY_REQUESTS, e.getMessage());
         return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
                 .header(HttpHeaders.RETRY_AFTER, String.valueOf(e.retryAfterSeconds()))

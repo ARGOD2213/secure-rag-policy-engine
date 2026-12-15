@@ -9,6 +9,7 @@ import io.github.argod2213.policyrag.rag.AskController;
 import io.github.argod2213.policyrag.rag.LlmAnswer;
 import io.github.argod2213.policyrag.security.AuthController;
 import io.github.argod2213.policyrag.security.CurrentUser;
+import io.github.argod2213.policyrag.security.LoginThrottle;
 import io.github.argod2213.policyrag.security.RefreshTokenStore;
 import io.github.argod2213.policyrag.security.SecurityConfig;
 import io.github.argod2213.policyrag.security.TokenService;
@@ -41,7 +42,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 @WebMvcTest(controllers = {AuthController.class, AskController.class})
 @Import({SecurityConfig.class, TokenService.class, RefreshTokenStore.class, CurrentUser.class, AccessPolicy.class,
-        RateLimiter.class})
+        RateLimiter.class, LoginThrottle.class})
 @EnableConfigurationProperties(AppProperties.class)
 @ActiveProfiles("test")
 @TestPropertySource(properties = "app.rate-limit.ask-requests-per-minute=2")

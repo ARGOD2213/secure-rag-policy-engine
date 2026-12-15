@@ -25,27 +25,38 @@ public class AuthController {
     private final UserDetailsService users;
     private final PasswordEncoder passwordEncoder;
     private final TokenService tokenService;
+    private final LoginThrottle loginThrottle;
 
-    public AuthController(UserDetailsService users, PasswordEncoder passwordEncoder, TokenService tokenService) {
+    public AuthController(UserDetailsService users, PasswordEncoder passwordEncoder, TokenService tokenService,
+                          LoginThrottle loginThrottle) {
         this.users = users;
         this.passwordEncoder = passwordEncoder;
         this.tokenService = tokenService;
+        this.loginThrottle = loginThrottle;
     }
 
+    /** Exchanges username + password for an access token and a refresh token. */
     @PostMapping("/token")
     public TokenService.TokenResponse token(@Valid @RequestBody LoginRequest request) {
+        String username = request.username();
+        // Brute-force protection: a username with too many recent failures gets 429 before any check.
+        loginThrottle.checkNotLocked(username);
+
         UserDetails user;
         try {
-            user = users.loadUserByUsername(request.username());
+            user = users.loadUserByUsername(username);
         } catch (UsernameNotFoundException e) {
             // Spend the same hashing time as a real check so response timing does not reveal
-            // which usernames exist.
+            // which usernames exist. The failure is counted too, for the same reason.
             passwordEncoder.matches(request.password(), DUMMY_HASH);
+            loginThrottle.recordFailure(username);
             throw invalidCredentials();
         }
         if (!passwordEncoder.matches(request.password(), user.getPassword())) {
+            loginThrottle.recordFailure(username);
             throw invalidCredentials();
         }
+        loginThrottle.recordSuccess(username);
         return tokenService.issue(user);
     }
 

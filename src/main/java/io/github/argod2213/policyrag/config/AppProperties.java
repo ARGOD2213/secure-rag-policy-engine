@@ -34,11 +34,18 @@ public record AppProperties(@Valid @NotNull Security security,
             @NotBlank String issuer,
             @NotNull Duration tokenTtl,
             @DefaultValue("8h") Duration refreshTokenTtl,
-            @Valid List<DemoUser> users) {
+            @Valid List<DemoUser> users,
+            @Valid @DefaultValue LoginThrottle loginThrottle) {
 
         public List<DemoUser> users() {
             return users == null ? List.of() : users;
         }
+    }
+
+    /** Brute-force protection on login, see {@code LoginThrottle}. */
+    public record LoginThrottle(@DefaultValue("true") boolean enabled,
+                                @Min(1) @DefaultValue("5") int maxFailures,
+                                @NotNull @DefaultValue("15m") Duration lockDuration) {
     }
 
     /** A bootstrap user. Real deployments should replace this with an identity provider. */

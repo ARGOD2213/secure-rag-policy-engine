@@ -137,6 +137,12 @@ employee calling `POST /api/documents`). Both return RFC 9457 problem details fr
 password or an unknown user returns the same 401 body, and unknown users still cost one BCrypt check, so timing does
 not reveal which usernames exist.
 
+**How do you stop password guessing?**
+`LoginThrottle`: after 5 wrong passwords in a row for one username, that username is locked for 15 minutes and every
+login attempt (even with the right password) gets 429 with `Retry-After`. A successful login resets the count.
+Unknown usernames are counted the same way, so the lockout does not reveal which usernames exist. Trade-off: someone
+can lock a known username for 15 minutes; a per-IP limit at the load balancer would complement it.
+
 **JWT expiry and refresh?**
 `TokenService` issues a 15-minute access token (`token_use=access`, roles) and an 8-hour refresh token
 (`token_use=refresh`, no roles), both HS256 with issuer and `jti`. The resource-server decoder only accepts

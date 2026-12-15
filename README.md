@@ -180,7 +180,8 @@ writing and deleting both inside one transaction (see the document endpoints bel
 
 ## 5. API walkthrough
 
-All error bodies are RFC 9457 problem details (`application/problem+json`). Demo users (password `password`):
+Handled errors (400, 401, 403, 404, 409, 429, 503) return RFC 9457 problem details (`application/problem+json`);
+an unexpected error (e.g. database down) is a plain 500 from Spring Boot's default error handling. Demo users (password `password`):
 `alice` (EMPLOYEE), `hana` (EMPLOYEE, HR), `felix` (EMPLOYEE, FINANCE), `admin` (ADMIN).
 
 | Method | Path | Who can call |

@@ -18,9 +18,13 @@ spring:
       max-request-size: 20MB
   http:
     client:
-      # Bound how long a request thread waits on the model provider
-      connect-timeout: 5s
-      read-timeout: 60s
+      # Bound how long a request thread waits on the model provider. Spring Boot applies these to its
+      # RestClient.Builder, which Spring AI's OpenAI and Ollama clients use. A timeout becomes
+      # ModelUnavailableException -> 503 with Retry-After (proved by ProductionWiringIT and
+      # AnswerServiceFailureTest). spring.ai.retry also retries timeouts, so the worst-case wait for one
+      # question is about max-attempts x read-timeout plus backoff (3 x 60s + 3s by default).
+      connect-timeout: ${MODEL_CONNECT_TIMEOUT:5s}
+      read-timeout: ${MODEL_READ_TIMEOUT:60s}
   ai:
     retry:
       # Spring AI retries transient provider errors (5xx, 429). Keep it short for interactive calls.

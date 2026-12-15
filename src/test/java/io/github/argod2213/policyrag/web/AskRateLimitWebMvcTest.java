@@ -7,6 +7,7 @@ import io.github.argod2213.policyrag.rag.AnswerResponse;
 import io.github.argod2213.policyrag.rag.AnswerService;
 import io.github.argod2213.policyrag.rag.AskController;
 import io.github.argod2213.policyrag.rag.LlmAnswer;
+import io.github.argod2213.policyrag.rag.ModelUnavailableException;
 import io.github.argod2213.policyrag.security.AuthController;
 import io.github.argod2213.policyrag.security.CurrentUser;
 import io.github.argod2213.policyrag.security.LoginThrottle;
@@ -25,6 +26,7 @@ import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 
+import java.net.SocketTimeoutException;
 import java.time.Duration;
 import java.util.List;
 
@@ -74,6 +76,18 @@ class AskRateLimitWebMvcTest {
         // Another user is not affected.
         ask(bearer("hana")).andExpect(status().isOk());
         verify(answerService, times(3)).answer(anyString(), any(), any(), anyString());
+    }
+
+    @Test
+    void modelTimeoutGets503WithRetryAfter() throws Exception {
+        when(answerService.answer(anyString(), any(), any(), anyString()))
+                .thenThrow(new ModelUnavailableException(new SocketTimeoutException("Read timed out")));
+
+        ask(bearer("admin"))
+                .andExpect(status().isServiceUnavailable())
+                .andExpect(header().string(HttpHeaders.RETRY_AFTER, "10"))
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                .andExpect(jsonPath("$.status").value(503));
     }
 
     @Test

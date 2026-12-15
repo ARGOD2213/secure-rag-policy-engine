@@ -12,10 +12,17 @@ import org.springframework.boot.testcontainers.service.connection.ServiceConnect
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
 import org.springframework.test.context.ActiveProfiles;
+import org.springframework.web.client.ResourceAccessException;
+import org.springframework.web.client.RestClient;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.utility.DockerImageName;
 
+import java.net.ServerSocket;
+import java.net.http.HttpTimeoutException;
+import java.time.Duration;
+
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Starts the app the way Render starts it: the real OpenAI chat and embedding beans from Spring AI's
@@ -35,7 +42,9 @@ import static org.assertj.core.api.Assertions.assertThat;
         "spring.ai.openai.api-key=dummy-key-for-startup-test",
         "spring.ai.openai.base-url=http://localhost:9",
         "spring.ai.retry.max-attempts=1",
-        "spring.ai.vectorstore.pgvector.dimensions=1536"
+        "spring.ai.vectorstore.pgvector.dimensions=1536",
+        // Short read timeout so the timeout test below finishes quickly (production uses 60s)
+        "spring.http.client.read-timeout=2s"
 })
 @ActiveProfiles("test")
 @Import(ProductionWiringIT.Database.class)
@@ -50,11 +59,36 @@ class ProductionWiringIT {
     @Autowired
     PolicyDocsMcpTools mcpTools;
 
+    @Autowired
+    RestClient.Builder restClientBuilder;
+
     @Test
     void contextStartsWithTheRealOpenAiBeansAndTheMcpTools() {
         assertThat(chatModel).isInstanceOf(OpenAiChatModel.class);
         assertThat(answerService).isNotNull();
         assertThat(mcpTools).isNotNull();
+    }
+
+    /**
+     * spring.http.client.read-timeout is applied to Spring Boot's RestClient.Builder, which is the
+     * builder Spring AI's OpenAI (and Ollama) auto-configuration uses for model calls. This proves the
+     * property really bounds a call: the server below accepts the connection but never answers, and
+     * Boot's default client (the JDK HttpClient) cancels the request with HttpTimeoutException.
+     * AnswerServiceFailureTest then shows such a timeout becomes ModelUnavailableException (503).
+     */
+    @Test
+    void modelHttpClientGivesUpAfterTheConfiguredReadTimeout() throws Exception {
+        try (ServerSocket silentServer = new ServerSocket(0)) {
+            RestClient client = restClientBuilder.baseUrl("http://localhost:" + silentServer.getLocalPort()).build();
+            long start = System.nanoTime();
+
+            assertThatThrownBy(() -> client.get().uri("/v1/models").retrieve().body(String.class))
+                    .isInstanceOf(ResourceAccessException.class)
+                    .hasRootCauseInstanceOf(HttpTimeoutException.class);
+
+            Duration waited = Duration.ofNanos(System.nanoTime() - start);
+            assertThat(waited).isBetween(Duration.ofSeconds(1), Duration.ofSeconds(10));
+        }
     }
 
     /** Only the database; the AI models come from the real auto-configuration. */

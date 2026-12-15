@@ -11,6 +11,9 @@ import org.springframework.ai.chat.model.ChatModel;
 import org.springframework.ai.chat.model.ChatResponse;
 import org.springframework.ai.chat.model.Generation;
 
+import org.springframework.web.client.ResourceAccessException;
+
+import java.net.http.HttpTimeoutException;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Set;
@@ -47,6 +50,19 @@ class AnswerServiceFailureTest {
 
         assertThatThrownBy(() -> service.answer("remote days?", null, EMPLOYEE))
                 .isInstanceOf(ModelUnavailableException.class);
+    }
+
+    @Test
+    void modelReadTimeoutSurfacesAsModelUnavailable() {
+        // What RestClient throws when spring.http.client.read-timeout runs out (see ProductionWiringIT).
+        AnswerService service = service(prompt -> {
+            throw new ResourceAccessException("I/O error on POST request: Request cancelled",
+                    new HttpTimeoutException("Request cancelled"));
+        });
+
+        assertThatThrownBy(() -> service.answer("remote days?", null, EMPLOYEE))
+                .isInstanceOf(ModelUnavailableException.class)
+                .hasRootCauseInstanceOf(HttpTimeoutException.class);
     }
 
     @Test

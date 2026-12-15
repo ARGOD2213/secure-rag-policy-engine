@@ -431,7 +431,7 @@ repo.
 
 ## 21. Where MCP would fit (future work, no code)
 
-MCP (Model Context Protocol) is a standard way for an AI client (Claude Desktop, an IDE agent, another service) to call
+MCP (Model Context Protocol) is a standard way for an AI client (a desktop chat app, an IDE agent, another service) to call
 tools exposed by a server. **There is no MCP code in this repo.** A natural extension would be an MCP server exposing
 two tools backed by the existing services: `search_policies(question)` -> `RetrievalService.retrieve()` and
 `ask_policy(question)` -> `AnswerService.answer()`, with the caller's identity mapped to roles so the same
